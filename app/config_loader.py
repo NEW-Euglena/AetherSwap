@@ -44,8 +44,11 @@ def get_steam_credentials() -> dict:
     return get_steam()
 def get_buff_credentials() -> dict:
     return get_buff()
-def update_steam_creds(cookies: str, session_id: str, steam_id: str = None) -> None:
-    update_steam_credentials(cookies, session_id, steam_id)
+def update_steam_creds(
+    cookies: str, session_id: str, steam_id: str = None,
+    *, cookies_by_host: dict[str, str] | None = None,
+) -> None:
+    update_steam_credentials(cookies, session_id, steam_id, cookies_by_host=cookies_by_host)
 def update_buff_creds(
     cookies: str,
     user_agent: str = None,

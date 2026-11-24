@@ -34,7 +34,7 @@ def test_refresh_account_region_currency_success_marks_account_safe(monkeypatch)
         "update_account",
         lambda account_id, **kwargs: updates.setdefault("payload", kwargs) or {"id": account_id, **kwargs},
     )
-    monkeypatch.setattr(gift_engine, "get_wallet_balance", lambda cookies: {"currency_code": "CNY", "currency_id": 23})
+    monkeypatch.setattr(gift_engine, "get_wallet_balance", lambda cookies, **_kwargs: {"currency_code": "CNY", "currency_id": 23})
 
     result = account_region.refresh_account_region_currency("acc1")
 
@@ -61,7 +61,7 @@ def test_refresh_account_region_currency_uses_settlement_currency_as_region_sour
     monkeypatch.setattr(
         gift_engine,
         "get_wallet_balance",
-        lambda cookies: {"currency_code": "CNY", "currency_id": 23, "wallet_country": "IN"},
+        lambda cookies, **_kwargs: {"currency_code": "CNY", "currency_id": 23, "wallet_country": "IN"},
     )
 
     result = account_region.refresh_account_region_currency("acc1")
@@ -88,7 +88,7 @@ def test_refresh_account_region_currency_can_fallback_to_wallet_country_for_unkn
     monkeypatch.setattr(
         gift_engine,
         "get_wallet_balance",
-        lambda cookies: {"currency_code": "XYZ", "currency_id": 99, "wallet_country": "CN"},
+        lambda cookies, **_kwargs: {"currency_code": "XYZ", "currency_id": 99, "wallet_country": "CN"},
     )
 
     result = account_region.refresh_account_region_currency("acc1")
@@ -111,7 +111,7 @@ def test_refresh_account_region_currency_marks_missing_currency_unsafe(monkeypat
         "update_account",
         lambda account_id, **kwargs: updates.setdefault("payload", kwargs) or {"id": account_id, **kwargs},
     )
-    monkeypatch.setattr(gift_engine, "get_wallet_balance", lambda cookies: {"currency_id": 0})
+    monkeypatch.setattr(gift_engine, "get_wallet_balance", lambda cookies, **_kwargs: {"currency_id": 0})
 
     result = account_region.refresh_account_region_currency("acc1")
 
@@ -181,7 +181,7 @@ def test_refresh_account_region_currency_rejects_cookie_for_different_account(mo
     monkeypatch.setattr(
         gift_engine,
         "get_wallet_balance",
-        lambda cookies: (_ for _ in ()).throw(AssertionError("mismatched cookie must not fetch wallet")),
+        lambda cookies, **_kwargs: (_ for _ in ()).throw(AssertionError("mismatched cookie must not fetch wallet")),
     )
 
     result = account_region.refresh_account_region_currency("acc1")
@@ -268,7 +268,7 @@ def test_get_wallet_balance_fallback_returns_currency_for_zero_balance(monkeypat
     }
 
     monkeypatch.setattr(proxy_manager, "get_proxy_manager", lambda: _ProxyManager())
-    monkeypatch.setattr(gift_engine, "get_base_auth_status", lambda cookies: ("jwt-token", "CN", {}))
+    monkeypatch.setattr(gift_engine, "get_base_auth_status", lambda cookies, **_kwargs: ("jwt-token", "CN", {}))
     monkeypatch.setattr(gift_engine.requests, "get", lambda *args, **kwargs: _Response("", payload))
 
     wallet = gift_engine.get_wallet_balance("steamLoginSecure=x")
@@ -333,7 +333,7 @@ def test_gift_balance_syncs_wallet_currency_to_current_account(monkeypatch):
     monkeypatch.setattr(
         gift.gift_engine,
         "get_wallet_balance",
-        lambda cookies: {
+        lambda cookies, **_kwargs: {
             "balance_raw": 409,
             "balance_display": "¥4.09",
             "currency_code": "CNY",

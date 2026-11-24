@@ -250,13 +250,13 @@ def test_steam_auto_relogin_does_not_reuse_cookie_from_different_account(monkeyp
         lambda username, password, guard: (
             True,
             "",
-            {"sessionid": "new-session", "steamLoginSecure": "222%7C%7Cnew-token"},
+            {"steamcommunity.com": {"sessionid": "new-session", "steamLoginSecure": "222%7C%7Cnew-token"}},
         ),
     )
     monkeypatch.setattr(
         steam_auth,
         "update_steam_creds",
-        lambda cookie, session_id, steam_id=None: calls.append(("update_creds", cookie, session_id, steam_id)),
+        lambda cookie, session_id, steam_id=None, **_kwargs: calls.append(("update_creds", cookie, session_id, steam_id)),
     )
     monkeypatch.setattr(steam_auth, "fetch_steam_profile_via_api", lambda steam_id, cookies: ("New User", "avatar"))
     monkeypatch.setattr(

@@ -688,7 +688,7 @@ def _run_sell_phase_impl(cfg: dict, state, flow_id: str, items: Optional[list] =
     account_currency_cached = (account.get("currency_code") or "").strip().upper()
     region_check = refresh_account_region_currency(
         account.get("id"),
-        cookies_raw=cred_steam.get("cookies", ""),
+        credentials=cred_steam,
     )
     if not region_check.get("ok"):
         ctx.log(

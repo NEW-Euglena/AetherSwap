@@ -56,6 +56,14 @@ def parse_cookies(cookie_str: str) -> dict:
             k, _, v = s.partition("=")
             out[k.strip()] = v.strip()
     return out
+
+
+def cookies_for_host(cookies: dict, host: str) -> requests.cookies.RequestsCookieJar:
+    """将请求 Cookie 绑定到目标域，避免重定向发送给其他站点。"""
+    jar = requests.cookies.RequestsCookieJar()
+    for name, value in cookies.items():
+        jar.set(name, value, domain=host, path="/", secure=True)
+    return jar
 def create_market_session(
     cookies_raw: str,
     steam_id: str,

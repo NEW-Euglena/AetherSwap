@@ -10,6 +10,7 @@ from app import gift_engine
 from app.accounts import get_current_account, update_account
 from app.services.account_region import _region_from_settlement_currency
 from app.services.steam_auth import steam_id_from_cookie_str
+from config import STEAM_CHECKOUT_HOST, STEAM_COMMUNITY_HOST, STEAM_STORE_HOST, steam_cookie_for_host
 router = APIRouter()
 _gift_tasks: dict[str, dict] = {}
 _task_lock = threading.Lock()
@@ -33,16 +34,8 @@ def _get_task(task_id: str) -> Optional[dict]:
     with _task_lock:
         t = _gift_tasks.get(task_id)
         return dict(t) if t else None
-def _get_cookies_raw() -> str:
-    """从凭证配置中获取完整 cookies 字符串。"""
-    creds = get_steam_credentials()
-    return creds.get("cookies", "")
-def _get_steam_id() -> str:
-    """从凭证配置中获取 steam_id。"""
-    creds = get_steam_credentials()
-    return creds.get("steam_id", "")
-def _check_cookies(cookies_raw: str) -> Optional[dict]:
-    """检查 cookies 中是否包含必要的登录字段，不满足时返回错误 dict。"""
+def _check_cookies(credentials: dict) -> Optional[dict]:
+    cookies_raw = steam_cookie_for_host(credentials, STEAM_COMMUNITY_HOST)
     if not cookies_raw:
         return {"ok": False, "error": "Steam 凭证未配置，请先登录 Steam"}
     lower = cookies_raw.lower()
@@ -51,7 +44,7 @@ def _check_cookies(cookies_raw: str) -> Optional[dict]:
     cur = get_current_account()
     if cur:
         expected_steam_id = str(cur.get("steam_id") or "").strip()
-        saved_steam_id = str((get_steam_credentials() or {}).get("steam_id") or "").strip()
+        saved_steam_id = str(credentials.get("steam_id") or "").strip()
         cookie_steam_id = steam_id_from_cookie_str(cookies_raw)
         actual_steam_id = cookie_steam_id or saved_steam_id
         if expected_steam_id and actual_steam_id and expected_steam_id != actual_steam_id:
@@ -83,11 +76,12 @@ def _sync_wallet_info_to_current_account(info: dict) -> None:
     )
 @router.get("/api/gift/friends")
 def api_get_friends():
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
+    credentials = get_steam_credentials()
+    err = _check_cookies(credentials)
     if err:
         return err
-    steam_id = _get_steam_id()
+    cookies_raw = steam_cookie_for_host(credentials, STEAM_COMMUNITY_HOST)
+    steam_id = credentials.get("steam_id", "")
     if not steam_id:
         return {"ok": False, "error": "Steam steam_id 未配置"}
     try:
@@ -99,10 +93,13 @@ class EditionsBody(BaseModel):
     store_url: str
 @router.post("/api/gift/editions")
 def api_get_editions(body: EditionsBody):
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
+    credentials = get_steam_credentials()
+    err = _check_cookies(credentials)
     if err:
         return err
+    cookies_raw = steam_cookie_for_host(credentials, STEAM_STORE_HOST)
+    if not cookies_raw:
+        return {"ok": False, "error": "缺少 Steam 商店 Cookie，请在账号管理中重新登录"}
     app_id = gift_engine.extract_appid_from_url(body.store_url)
     if not app_id:
         return {"ok": False, "error": "无法从链接中解析 App ID"}
@@ -117,10 +114,14 @@ class GiftBody(BaseModel):
     item_type: str  
 @router.post("/api/gift/send")
 def api_gift_send(body: GiftBody):
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
+    credentials = get_steam_credentials()
+    err = _check_cookies(credentials)
     if err:
         return err
+    cookies_raw = steam_cookie_for_host(credentials, STEAM_STORE_HOST)
+    checkout_cookies_raw = steam_cookie_for_host(credentials, STEAM_CHECKOUT_HOST)
+    if not cookies_raw or not checkout_cookies_raw:
+        return {"ok": False, "error": "缺少 Steam 商店或结账 Cookie，请在账号管理中重新登录"}
     task_id = str(uuid.uuid4())
     _new_task(task_id)
     def _run():
@@ -133,6 +134,7 @@ def api_gift_send(body: GiftBody):
             friend_steamid=body.friend_steamid,
             item_id=body.item_id,
             item_type=body.item_type,
+            checkout_cookies_raw=checkout_cookies_raw,
         )
         for step in gen:
             _append_progress(task_id, step)
@@ -147,12 +149,15 @@ def api_gift_task(task_id: str):
     return {"ok": True, "task": task}
 @router.get("/api/gift/balance")
 def api_gift_balance():
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
+    credentials = get_steam_credentials()
+    err = _check_cookies(credentials)
     if err:
         return err
     try:
-        info = gift_engine.get_wallet_balance(cookies_raw)
+        cookies_raw = steam_cookie_for_host(credentials, STEAM_COMMUNITY_HOST)
+        info = gift_engine.get_wallet_balance(
+            cookies_raw, store_cookies_raw=steam_cookie_for_host(credentials, STEAM_STORE_HOST),
+        )
         _sync_wallet_info_to_current_account(info)
         return {"ok": True, **info}
     except Exception as e:
@@ -160,11 +165,14 @@ def api_gift_balance():
 @router.get("/api/gift/debug-config")
 def api_gift_debug_config():
     """临时调试：查看 Steam store_user_config 的原始字段"""
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
+    credentials = get_steam_credentials()
+    err = _check_cookies(credentials)
     if err:
         return err
     try:
+        cookies_raw = steam_cookie_for_host(credentials, STEAM_STORE_HOST)
+        if not cookies_raw:
+            return {"ok": False, "error": "缺少 Steam 商店 Cookie，请在账号管理中重新登录"}
         _, country_code, config_data = gift_engine.get_base_auth_status(cookies_raw)
         wallet_fields = {k: v for k, v in config_data.items() if "wallet" in k.lower() or "balance" in k.lower() or "currency" in k.lower()}
         return {"ok": True, "country_code": country_code, "wallet_fields": wallet_fields, "all_keys": list(config_data.keys())}

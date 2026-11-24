@@ -70,7 +70,9 @@ def test_manual_verification_and_inventory_relogin_share_one_result(monkeypatch,
         entered.set()
         assert release.wait(3)
         if login_ok:
-            return True, "", {"steamLoginSecure": "76561198000000000%7C%7Cnew-token", "sessionid": "new"}
+            return True, "", {"steamcommunity.com": {
+                "steamLoginSecure": "76561198000000000%7C%7Cnew-token", "sessionid": "new",
+            }}
         return False, "auth_pending: pending", {}
 
     auth_env.login.side_effect = login
@@ -110,7 +112,9 @@ def test_cookie_subject_not_saved_metadata_controls_account_reuse(monkeypatch, a
 def test_changed_account_does_not_receive_inflight_credentials(auth_env):
     def login(*_args):
         auth_env.account["id"] = "account-2"
-        return True, "", {"steamLoginSecure": "76561198000000000%7C%7Cnew"}
+        return True, "", {"steamcommunity.com": {
+            "steamLoginSecure": "76561198000000000%7C%7Cnew", "sessionid": "new",
+        }}
 
     auth_env.login.side_effect = login
 
@@ -138,7 +142,7 @@ def test_default_polling_accepts_token_after_old_ten_poll_limit(monkeypatch):
     assert len(calls) == 11
 
 
-@pytest.mark.parametrize("status", [429, 500, 503])
+@pytest.mark.parametrize("status", [403, 429, 500, 503])
 def test_cookie_http_errors_are_unknown_not_valid(monkeypatch, status):
     response = SimpleNamespace(status_code=status, url="https://steamcommunity.com/my/", text="null", json=lambda: None)
     monkeypatch.setattr(steam_auth._req.Session, "get", lambda *_args, **_kw: response)

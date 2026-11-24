@@ -180,7 +180,7 @@ def test_do_steampy_login_repairs_upstream_single_poll_and_restores_patch(monkey
 
     assert ok is True
     assert error == ""
-    assert cookies["steamLoginSecure"].startswith("76561198000000000")
+    assert cookies["steamcommunity.com"]["steamLoginSecure"].startswith("76561198000000000")
     assert poll_count["value"] == 2
     assert LoginExecutor._pool_sessions_steam is original_pool
 
@@ -188,12 +188,16 @@ def test_do_steampy_login_repairs_upstream_single_poll_and_restores_patch(monkey
 def test_do_steampy_login_once_injects_proxy_and_bounded_timeout(monkeypatch):
     import requests
     from steampy import client as steampy_client
+    from steampy.login import LoginExecutor
     from app.services import steam_auth
 
     request_calls = []
+    original_rewrite = LoginExecutor.set_sessionid_cookies
 
     def fake_request(_session, method, url, **kwargs):
         request_calls.append((method, url, kwargs))
+        if url == "https://steamcommunity.com/":
+            _session.cookies.set("sessionid", "issued-session-id", domain="steamcommunity.com")
         return _JsonResponse({})
 
     class FakeSteamClient:
@@ -206,7 +210,12 @@ def test_do_steampy_login_once_injects_proxy_and_bounded_timeout(monkeypatch):
             )
 
         def login(self):
+            assert self._session.cookies["sessionid"] == "issued-session-id"
             self._session.get("https://steamcommunity.com/login")
+            for host in ("store.steampowered.com", "checkout.steampowered.com"):
+                self._session.cookies.set("sessionid", host, domain=host)
+                self._session.cookies.set("steamLoginSecure", f"76561198000000000%7C%7C{host}", domain=host)
+            LoginExecutor("demo", "demo", "demo", self._session).set_sessionid_cookies()
 
         def is_session_alive(self):
             return True
@@ -218,7 +227,7 @@ def test_do_steampy_login_once_injects_proxy_and_bounded_timeout(monkeypatch):
     monkeypatch.setattr(requests.Session, "request", fake_request)
     monkeypatch.setattr(steampy_client, "SteamClient", FakeSteamClient)
 
-    ok, error, _cookies = steam_auth._do_steampy_login_once(
+    ok, error, cookies = steam_auth._do_steampy_login_once(
         "user",
         "password",
         {"shared_secret": "secret"},
@@ -227,10 +236,40 @@ def test_do_steampy_login_once_injects_proxy_and_bounded_timeout(monkeypatch):
 
     assert ok is True
     assert error == ""
-    assert len(request_calls) == 1
-    assert request_calls[0][2]["proxies"] == proxy
-    assert request_calls[0][2]["timeout"] == (10, 25)
-    assert request_calls[0][2]["verify"] is False
+    assert cookies["steamcommunity.com"]["sessionid"] == "issued-session-id"
+    assert cookies["store.steampowered.com"]["sessionid"] == "store.steampowered.com"
+    assert cookies["checkout.steampowered.com"]["sessionid"] == "checkout.steampowered.com"
+    assert LoginExecutor.set_sessionid_cookies is original_rewrite
+    assert [url for _, url, _ in request_calls] == [
+        "https://steamcommunity.com/", "https://steamcommunity.com/login",
+    ]
+    for _, _, kwargs in request_calls:
+        assert kwargs["proxies"] == proxy
+        assert kwargs["timeout"] == (10, 25)
+        assert kwargs["verify"] is False
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_automatic_login_does_not_start_without_a_community_sessionid(monkeypatch, status):
+    import requests
+    from steampy import client as steampy_client
+    from app.services import steam_auth
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self._session = requests.Session()
+
+        def login(self):
+            pytest.fail("缺少社区 sessionid 时不能发送登录请求")
+
+    monkeypatch.setattr(steampy_client, "SteamClient", FakeClient)
+    monkeypatch.setattr(requests.Session, "request", lambda *_args, **_kw: _JsonResponse({}, status))
+    ok, error, cookies = steam_auth._do_steampy_login_once("demo", "demo", None)
+
+    assert ok is False
+    assert cookies == {}
+    assert "初始化 Steam 社区会话" in error
+    assert ("HTTP 403" if status == 403 else "未收到 sessionid") in error
 
 
 def test_steam_login_strategy_one_retries_network_error_through_proxy(monkeypatch):
@@ -391,6 +430,7 @@ def test_do_steampy_login_converts_refresh_token_key_error_to_auth_pending(monke
     class FakeSteamClient:
         def __init__(self, **kwargs):
             self._session = requests.Session()
+            self._session.cookies.set("sessionid", "test", domain="steamcommunity.com")
 
         def login(self):
             raise KeyError("refresh_token")

@@ -5,6 +5,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import unquote
 _CONFIG_DIR = Path(__file__).resolve().parent
 _CREDENTIALS_FILE = _CONFIG_DIR / "credentials.json"
 _cache: dict = {}
@@ -76,6 +77,23 @@ def save_credentials(data: dict) -> None:
         _atomic_write_json(_CREDENTIALS_FILE, saved)
         _cache = {}
 _STEAM_COOKIE_NAMES = ("sessionid", "steamCountry", "steamLoginSecure", "browserid")
+STEAM_COMMUNITY_HOST = "steamcommunity.com"
+STEAM_STORE_HOST = "store.steampowered.com"
+STEAM_CHECKOUT_HOST = "checkout.steampowered.com"
+STEAM_COOKIE_HOSTS = (STEAM_COMMUNITY_HOST, STEAM_STORE_HOST, STEAM_CHECKOUT_HOST)
+
+
+def steam_cookie_for_host(steam: dict, host: str) -> str:
+    """按请求域读取凭据，兼容旧版只保存一份 Cookie 的配置。"""
+    if host not in STEAM_COOKIE_HOSTS:
+        return ""
+    if host == STEAM_COMMUNITY_HOST or "cookies_by_host" not in steam:
+        return steam.get("cookies") or steam.get("cookie") or ""
+    by_host = steam.get("cookies_by_host")
+    value = by_host.get(host) if isinstance(by_host, dict) else None
+    return value if isinstance(value, str) else ""
+
+
 def _filter_steam_cookies(cookie_str: str) -> str:
     seen = {}
     for part in cookie_str.split(";"):
@@ -90,22 +108,32 @@ def _steam_id_from_cookies(cookies: str) -> Optional[str]:
     for part in (cookies or "").split(";"):
         part = part.strip()
         if part.lower().startswith("steamloginsecure="):
-            val = part.split("=", 1)[1].strip()
-            if "%7C%7C" in val:
-                return val.split("%7C%7C")[0].strip()
-            if "||" in val:
-                return val.split("||")[0].strip()
-            if val.isdigit():
-                return val
+            subject = unquote(part.split("=", 1)[1]).split("||", 1)[0].strip()
+            return subject if subject.isdigit() else None
     return None
-def update_steam_credentials(cookies: str, session_id: str, steam_id: str = None) -> None:
+def update_steam_credentials(
+    cookies: str,
+    session_id: str,
+    steam_id: str = None,
+    *,
+    cookies_by_host: Optional[dict[str, str]] = None,
+) -> None:
     global _cache
     with _credentials_lock:
         data = _load().copy()
         steam = dict(data.get("steam", {}))
+        sid = steam_id or _steam_id_from_cookies(cookies)
+        if cookies_by_host is None and sid and str(steam.get("steam_id")) == sid:
+            cookies_by_host = steam.get("cookies_by_host")
+        by_host = cookies_by_host if isinstance(cookies_by_host, dict) else {}
+        steam["cookies_by_host"] = {
+            host: _filter_steam_cookies(value)
+            for host, value in by_host.items()
+            if host in (STEAM_STORE_HOST, STEAM_CHECKOUT_HOST)
+            and isinstance(value, str) and sid and _steam_id_from_cookies(value) == sid
+        }
         steam["cookies"] = _filter_steam_cookies(cookies)
         steam["session_id"] = session_id
-        sid = steam_id or _steam_id_from_cookies(cookies)
         if sid:
             steam["steam_id"] = sid
         data["steam"] = steam

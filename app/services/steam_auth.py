@@ -24,6 +24,8 @@ from app.accounts import (
     set_current,
     update_account,
 )
+from config import STEAM_COMMUNITY_HOST, STEAM_COOKIE_HOSTS
+from steam.session import cookies_for_host, parse_cookies
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _STEAM_AUTH_POLL_MAX_ATTEMPTS = 30
@@ -39,13 +41,8 @@ class SteamAuthTokenPending(RuntimeError):
 
 
 def _verify_steam_cookies_valid(cookie_str: str, steam_id: str = "") -> Optional[bool]:
-    """Return True/False for confirmed validity, None for an inconclusive check."""
-    cookie_dict = {}
-    for part in (cookie_str or "").split(";"):
-        s = part.strip()
-        if "=" in s:
-            k, _, v = s.partition("=")
-            cookie_dict[k.strip()] = v.strip()
+    """验证社区会话。网络拒绝或状态无法确认时返回 None。"""
+    cookie_dict = parse_cookies(cookie_str or "")
     if not cookie_dict.get("steamLoginSecure"):
         return False
     cookie_steam_id = steam_id_from_cookie_str(cookie_str)
@@ -53,7 +50,7 @@ def _verify_steam_cookies_valid(cookie_str: str, steam_id: str = "") -> Optional
         return False
     session = _req.Session()
     session.verify = False
-    session.cookies.update(cookie_dict)
+    session.cookies.update(cookies_for_host(cookie_dict, STEAM_COMMUNITY_HOST))
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         "Accept": "application/json, text/javascript, */*; q=0.01",
@@ -66,14 +63,16 @@ def _verify_steam_cookies_valid(cookie_str: str, steam_id: str = "") -> Optional
             allow_redirects=True,
         )
         final_url = urlparse(response.url or "")
-        if final_url.scheme != "https" or final_url.hostname != "steamcommunity.com":
+        if final_url.scheme != "https" or final_url.hostname not in (STEAM_COMMUNITY_HOST, "login.steampowered.com"):
             return None
-        if final_url.path.startswith("/login"):
-            return False
-        if response.status_code in (401, 403):
+        if response.status_code == 401:
             return False
         if response.status_code != 200:
+            log(f"Steam 社区会话验证未完成，HTTP {response.status_code}", "warn", category="steam")
             return None
+        if final_url.hostname == "login.steampowered.com" or final_url.path.startswith("/login"):
+            log("Steam 社区会话验证跳转到登录页", "info", category="steam")
+            return False
         profile = re.fullmatch(r"/profiles/(\d+)(?:/.*)?", final_url.path)
         if profile:
             return profile.group(1) == cookie_steam_id
@@ -81,7 +80,8 @@ def _verify_steam_cookies_valid(cookie_str: str, steam_id: str = "") -> Optional
         if response.history and re.fullmatch(r"/id/[^/]+(?:/.*)?", final_url.path):
             return True
         return None
-    except _req.RequestException:
+    except _req.RequestException as exc:
+        log(f"Steam 社区会话查询失败（{type(exc).__name__}）", "warn", category="steam")
         return None
     finally:
         session.close()
@@ -91,13 +91,7 @@ def fetch_steam_profile_via_api(steam_id: str, cookies_str: str) -> tuple:
     display_name, avatar_url = "", ""
     session = _req.Session()
     session.verify = False
-    cookie_dict = {}
-    for part in (cookies_str or "").split(";"):
-        s = part.strip()
-        if "=" in s:
-            k, _, v = s.partition("=")
-            cookie_dict[k.strip()] = v.strip()
-    session.cookies.update(cookie_dict)
+    session.cookies.update(cookies_for_host(parse_cookies(cookies_str or ""), STEAM_COMMUNITY_HOST))
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     })
@@ -352,11 +346,11 @@ def _do_steampy_login_once(
     """
     import json
     import requests as _req
-    import requests.utils as rutils
     import urllib3
     urllib3.disable_warnings()
     _steampy_login_patch_lock.acquire()
     _old_pool_sessions = None
+    original_cookie_rewrite = None
     client = None
     old_client_request = None
     active_proxies = dict(request_proxies or {})
@@ -386,15 +380,33 @@ def _do_steampy_login_once(
             'Referer': 'https://steamcommunity.com/',
             'Accept-Language': 'zh-CN,zh;q=0.9',
         })
+        if not _login_cookies_for_host(client._session.cookies, STEAM_COMMUNITY_HOST).get("sessionid"):
+            response = client._session.get(f"https://{STEAM_COMMUNITY_HOST}/", allow_redirects=False)
+            if response.status_code >= 400:
+                return False, f"network_error: 初始化 Steam 社区会话时收到 HTTP {response.status_code}", {}
+            if not _login_cookies_for_host(client._session.cookies, STEAM_COMMUNITY_HOST).get("sessionid"):
+                return False, "network_error: 初始化 Steam 社区会话时未收到 sessionid，请检查加速器或代理", {}
+
+        original_cookie_rewrite = getattr(LoginExecutor, "set_sessionid_cookies", None)
+        if original_cookie_rewrite is not None:
+            def keep_transfer_cookies(executor):
+                # 登录转移响应已按域下发 Cookie，保留本次会话中的原始域归属。
+                if executor.session is not client._session:
+                    original_cookie_rewrite(executor)
+                    return
+                secure = _login_cookies_for_host(executor.session.cookies, STEAM_COMMUNITY_HOST)
+                if not steam_id_from_cookie_str(f"steamLoginSecure={secure.get('steamLoginSecure', '')}"):
+                    raise RuntimeError("Steam 登录转移响应缺少有效的社区令牌")
+
+            LoginExecutor.set_sessionid_cookies = keep_transfer_cookies
         client.login()
         if not client.is_session_alive():
-            return False, 'session_dead', {}
-        comm_cookies = client._session.cookies.get_dict(domain='steamcommunity.com')
-        store_cookies = client._session.cookies.get_dict(domain='store.steampowered.com')
-        merged = {**store_cookies, **comm_cookies}
-        if not merged.get('steamLoginSecure'):
-            merged = rutils.dict_from_cookiejar(client._session.cookies)
-        return True, '', merged
+            return False, "完成 Steam 登录后未能验证社区会话", {}
+        by_host = {host: _login_cookies_for_host(client._session.cookies, host) for host in STEAM_COOKIE_HOSTS}
+        community = by_host[STEAM_COMMUNITY_HOST]
+        if not community.get("sessionid") or not community.get("steamLoginSecure"):
+            return False, "完成 Steam 登录后缺少社区 sessionid 或 steamLoginSecure", {}
+        return True, "", by_host
     except Exception as e:
         err = str(e).lower()
         if isinstance(e, SteamAuthTokenPending) or (
@@ -406,6 +418,8 @@ def _do_steampy_login_once(
                     "Steam 登录确认尚未返回凭证；本次已停止等待，请稍后重试"
                 )
             return False, f"auth_pending: {detail}", {}
+        if isinstance(e, KeyError) and "sessionid" in err:
+            return False, "完成 Steam 登录时缺少有效的社区 sessionid，请重试或使用浏览器登录", {}
         network_error = _classify_steam_login_exception(e)
         if network_error.startswith("network_error:"):
             return False, network_error, {}
@@ -421,6 +435,8 @@ def _do_steampy_login_once(
     finally:
         if _old_pool_sessions is not None:
             LoginExecutor._pool_sessions_steam = _old_pool_sessions
+        if original_cookie_rewrite is not None:
+            LoginExecutor.set_sessionid_cookies = original_cookie_rewrite
         if client is not None and old_client_request is not None:
             client._session.request = old_client_request
         _steampy_login_patch_lock.release()
@@ -430,6 +446,14 @@ def _get_steam_login_proxy_manager():
     from utils.proxy_manager import get_proxy_manager
 
     return get_proxy_manager()
+
+
+def _login_cookies_for_host(jar, host: str) -> dict:
+    return {
+        cookie.name: cookie.value
+        for cookie in jar
+        if cookie.domain.lstrip(".") == host and not cookie.is_expired()
+    }
 
 
 def _do_steampy_login(
@@ -539,12 +563,6 @@ def steam_id_from_cookie_str(cookie_str: str) -> str:
             break
     subject = unquote(slc).split("||", 1)[0].strip()
     return subject if subject.isdigit() else ""
-def _extract_creds_from_cookie_dict(cookie_dict: dict) -> Tuple[str, str, str]:
-    """From a cookie dict return (cookie_str, session_id, steam_id)."""
-    cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
-    session_id = cookie_dict.get("sessionid", "")
-    steam_id = steam_id_from_cookie_str(cookie_str)
-    return cookie_str, session_id, steam_id
 _steam_auth_lock = threading.Lock()
 _steam_auth_inflight = None
 
@@ -623,7 +641,7 @@ def _try_steam_auto_relogin_impl(cur: Optional[dict] = None) -> tuple:
                 return True, "session_valid", "当前 Steam 会话有效，无需重新登录；本次未校验已保存的密码和令牌"
             if valid is None:
                 return False, "network_error", "暂时无法确认 Steam 会话状态，已保留现有凭证；请稍后重试"
-            log("auto_relogin: HTTP 验证显示现有 cookie 已过期，继续密码登录", "info", category="steam")
+            log("auto_relogin: Steam 社区未接受现有 Cookie，继续密码登录", "info", category="steam")
     if not username or not password:
         log("auto_relogin: 无账号或密码", "warn", category="steam")
         return False, "no_creds", "未保存账号或密码，无法自动登录"
@@ -634,14 +652,21 @@ def _try_steam_auto_relogin_impl(cur: Optional[dict] = None) -> tuple:
         log("auto_relogin: 已检测到 shared_secret，将自动处理 2FA", "info", category="steam")
     else:
         log("auto_relogin: 未配置 shared_secret，以无 2FA 方式尝试登录", "info", category="steam")
-    ok, err_code, cookie_dict = _do_steampy_login(username, password, steam_guard_dict)
-    if ok and cookie_dict.get("steamLoginSecure"):
-        cookie_str, session_id, steam_id = _extract_creds_from_cookie_dict(cookie_dict)
+    ok, err_code, by_host = _do_steampy_login(username, password, steam_guard_dict)
+    if ok:
+        community = by_host[STEAM_COMMUNITY_HOST]
+        cookie_str = "; ".join(f"{k}={v}" for k, v in community.items())
+        session_id = community["sessionid"]
+        steam_id = steam_id_from_cookie_str(cookie_str)
         if (get_current_account() or {}).get("id") != account_id:
             return False, "account_changed", "当前账号已切换，本次登录凭证未保存"
         if not steam_id or (cur.get("steam_id") and steam_id != str(cur["steam_id"])):
             return False, "account_mismatch", "Steam 返回的登录账号不匹配，凭证未保存"
-        update_steam_creds(cookie_str, session_id or "", steam_id=steam_id)
+        update_steam_creds(
+            cookie_str, session_id, steam_id=steam_id,
+            cookies_by_host={host: "; ".join(f"{k}={v}" for k, v in cookies.items())
+                             for host, cookies in by_host.items() if host != STEAM_COMMUNITY_HOST},
+        )
         try:
             dn, av = fetch_steam_profile_via_api(steam_id or cur.get("steam_id", ""), cookie_str)
             update_account(account_id,

@@ -22,7 +22,9 @@ from app.config_loader import (
 )
 from app.accounts import get_current_account, get_profile_dir, set_current, update_account
 from app.services.steam_auth import (
+    _verify_steam_cookies_valid,
     fetch_steam_profile_via_api,
+    steam_id_from_cookie_str,
     try_steam_auto_relogin,
 )
 from app.services.buff_auth import (
@@ -39,6 +41,8 @@ from app.services.buff_auth import (
     verify_manual_buff_credentials,
 )
 from app.runtime_env import get_runtime_profile
+from config import STEAM_CHECKOUT_HOST, STEAM_COMMUNITY_HOST, STEAM_STORE_HOST
+from steam.session import parse_cookies
 router = APIRouter()
 _relogin_lock = threading.Lock()
 _relogin_type = None
@@ -113,13 +117,64 @@ def _has_browser_cookie(cookies: list, name: str) -> bool:
         and str(cookie.get("value") or "").strip()
         for cookie in (cookies or [])
     )
-def _steam_id_from_cookie_str(cookie_str: str) -> str:
-    value = _cookie_value(cookie_str, "steamLoginSecure")
-    if "%7C%7C" in value:
-        return value.split("%7C%7C", 1)[0].strip()
-    if "||" in value:
-        return value.split("||", 1)[0].strip()
-    return value.strip() if value.strip().isdigit() else ""
+def _save_verified_steam_cookies(
+    cookie_str: str,
+    session_id: str,
+    account: Optional[dict],
+    *,
+    supplied_steam_id: str = "",
+    cookies_by_host: Optional[dict[str, str]] = None,
+) -> dict:
+    steam_id = steam_id_from_cookie_str(cookie_str)
+    if not steam_id:
+        return {"ok": False, "error": "Steam 社区 Cookie 缺少可识别的登录账号"}
+    expected = str((account or {}).get("steam_id") or "")
+    if any(value and value != steam_id for value in (expected, supplied_steam_id)):
+        return {"ok": False, "error": "Steam 社区登录账号与当前账号不匹配，凭据未保存"}
+    valid = _verify_steam_cookies_valid(cookie_str, steam_id)
+    if (get_current_account() or {}).get("id") != (account or {}).get("id"):
+        return {"ok": False, "error": "当前 Steam 账号已切换，凭据未保存"}
+    if valid is None:
+        return {"ok": False, "error": "Steam 社区会话暂时无法验证，请检查加速器或代理后重试"}
+    if not valid:
+        return {"ok": False, "error": "Steam 社区未接受此 Cookie，请登录社区后再试"}
+    update_steam_creds(cookie_str, session_id, steam_id, cookies_by_host=cookies_by_host)
+    if account:
+        display_name, avatar_url = fetch_steam_profile_via_api(steam_id, cookie_str)
+        update_account(
+            account["id"], steam_id=steam_id,
+            display_name=display_name or account.get("display_name", ""),
+            avatar_url=avatar_url or account.get("avatar_url", ""),
+        )
+    return {"ok": True, "message": "Steam Cookie 已保存", "steam_id": steam_id}
+
+
+def _finish_steam_browser_login(page, context, account: Optional[dict]) -> dict:
+    urls = {
+        STEAM_COMMUNITY_HOST: f"https://{STEAM_COMMUNITY_HOST}/market/",
+        STEAM_STORE_HOST: f"https://{STEAM_STORE_HOST}/cart/",
+        STEAM_CHECKOUT_HOST: f"https://{STEAM_CHECKOUT_HOST}/checkout/",
+    }
+    try:
+        response = page.goto(urls[STEAM_COMMUNITY_HOST], wait_until="domcontentloaded", timeout=10000)
+    except Exception:
+        return {"ok": False, "error": "浏览器无法打开 Steam 社区市场，请检查加速器或代理后重试"}
+    if response and response.status >= 400:
+        return {"ok": False, "error": f"浏览器访问 Steam 社区市场失败（HTTP {response.status}）"}
+    scoped = {
+        host: _cookie_header_from_browser([
+            cookie for cookie in context.cookies([url])
+            if str(cookie.get("domain") or "").lstrip(".") == host
+        ])
+        for host, url in urls.items()
+    }
+    cookies = parse_cookies(scoped.pop(STEAM_COMMUNITY_HOST))
+    if not cookies.get("steamLoginSecure") or not cookies.get("sessionid"):
+        return {"ok": False, "error": "未检测到 Steam 社区登录 Cookie，请在弹出的浏览器登录社区后再点击完成"}
+    cookie_str = "; ".join(f"{name}={value}" for name, value in cookies.items())
+    return _save_verified_steam_cookies(cookie_str, cookies["sessionid"], account, cookies_by_host=scoped)
+
+
 def _looks_like_browser_launch_error(exc: Exception) -> bool:
     text = str(exc).lower()
     return any(
@@ -261,17 +316,18 @@ def _relogin_worker(relogin_type: str) -> None:
         from playwright.sync_api import sync_playwright
         p = sync_playwright().start()
         if relogin_type == "steam":
-            cur = get_current_account()
-            profile_dir = get_profile_dir(cur.get("id") if cur else None)
+            steam_account = dict(get_current_account() or {})
+            profile_dir = get_profile_dir(steam_account.get("id"))
         else:
             profile_dir = Path(__file__).resolve().parent.parent.parent / "config" / "playwright_buff"
         profile_dir.mkdir(parents=True, exist_ok=True)
         context, temp_profile_dir = _launch_relogin_context(p, profile_dir, relogin_type)
         page = context.pages[0] if context.pages else context.new_page()
-        url = "https://store.steampowered.com/login/" if relogin_type == "steam" else "https://buff.163.com/"
+        url = (
+            f"https://{STEAM_COMMUNITY_HOST}/login/home/?goto=%2Fmarket%2F"
+            if relogin_type == "steam" else BUFF_ORIGIN
+        )
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        if relogin_type == "steam":
-            pass
         with _relogin_lock:
             _relogin_playwright, _relogin_browser, _relogin_context = p, None, context
         _relogin_ready.set()
@@ -281,40 +337,8 @@ def _relogin_worker(relogin_type: str) -> None:
             return
         if _relogin_success:
             if relogin_type == "steam":
-                try:
-                    page.goto("https://steamcommunity.com/market/", wait_until="domcontentloaded", timeout=10000)
-                except Exception:
-                    pass
-            cookies = (
-                context.cookies([BUFF_ORIGIN])
-                if relogin_type == "buff"
-                else context.cookies()
-            )
-            if relogin_type == "steam":
-                steam_cookies = [c for c in cookies if "steamcommunity" in (c.get("domain") or "") or "steampowered" in (c.get("domain") or "")]
-                selected = steam_cookies if steam_cookies else cookies
-                has_secure = _has_browser_cookie(selected, "steamLoginSecure")
-                cookie_str = _cookie_header_from_browser(selected)
-                session_id = next((c["value"] for c in selected if c.get("name") == "sessionid"), None) or next((c["value"] for c in cookies if c.get("name") == "sessionid"), None)
-                if not session_id or not has_secure:
-                    _relogin_error = "未检测到 Steam 登录 Cookie，请确认弹出的浏览器已经登录完成后再点击完成。"
-                else:
-                    if not _cookie_value(cookie_str, "sessionid"):
-                        cookie_str = f"{cookie_str}; sessionid={session_id}"
-                    update_steam_creds(cookie_str, session_id)
-                    cur = get_current_account()
-                    if cur:
-                        steam_id = None
-                        for c in cookies:
-                            if c.get("name") == "steamLoginSecure":
-                                v = c.get("value", "")
-                                if "%7C%7C" in v:
-                                    steam_id = v.split("%7C%7C")[0].strip()
-                                elif "||" in v:
-                                    steam_id = v.split("||")[0].strip()
-                                break
-                        display_name, avatar_url = fetch_steam_profile_via_api(steam_id or "", cookie_str)
-                        update_account(cur["id"], steam_id=steam_id or "", display_name=display_name, avatar_url=avatar_url)
+                result = _finish_steam_browser_login(page, context, steam_account)
+                _relogin_error = result.get("error")
             else:
                 verified, verify_status, verify_message = verify_buff_browser_session(page)
                 if not verified:
@@ -469,20 +493,20 @@ def api_auth_manual_cookie(relogin_type: str, body: ManualCookieBody):
     if not cookie_str:
         return {"ok": False, "error": "Cookie 不能为空"}
     if relogin_type == "steam":
-        session_id = (body.session_id or "").strip() or _cookie_value(cookie_str, "sessionid")
-        if not _cookie_value(cookie_str, "steamLoginSecure"):
-            return {"ok": False, "error": "Steam Cookie 缺少 steamLoginSecure"}
+        cookies = parse_cookies(cookie_str)
+        session_id = (body.session_id or "").strip() or cookies.get("sessionid", "")
+        if not cookies.get("steamLoginSecure"):
+            return {"ok": False, "error": "Steam 社区 Cookie 缺少 steamLoginSecure"}
         if not session_id:
-            return {"ok": False, "error": "Steam Cookie 缺少 sessionid"}
-        if not _cookie_value(cookie_str, "sessionid"):
-            cookie_str = f"{cookie_str}; sessionid={session_id}"
-        steam_id = (body.steam_id or "").strip() or _steam_id_from_cookie_str(cookie_str)
-        update_steam_creds(cookie_str, session_id, steam_id or None)
-        cur = get_current_account()
-        if cur:
-            display_name, avatar_url = fetch_steam_profile_via_api(steam_id or cur.get("steam_id", ""), cookie_str)
-            update_account(cur["id"], steam_id=steam_id or cur.get("steam_id", ""), display_name=display_name, avatar_url=avatar_url)
-        return {"ok": True, "message": "Steam Cookie 已保存", "steam_id": steam_id}
+            return {"ok": False, "error": "Steam 社区 Cookie 缺少 sessionid"}
+        if cookies.get("sessionid") and cookies["sessionid"] != session_id:
+            return {"ok": False, "error": "填写的 sessionid 与 Steam 社区 Cookie 不一致"}
+        cookies["sessionid"] = session_id
+        cookie_str = "; ".join(f"{name}={value}" for name, value in cookies.items())
+        return _save_verified_steam_cookies(
+            cookie_str, session_id, dict(get_current_account() or {}),
+            supplied_steam_id=(body.steam_id or "").strip(),
+        )
     if relogin_type == "buff":
         if not _cookie_value(cookie_str, "session"):
             return {"ok": False, "error": "Buff Cookie 缺少 session"}

@@ -3,10 +3,12 @@ import html
 import json
 import re
 import time
+from urllib.parse import urlsplit
 import requests
 import urllib3
 from bs4 import BeautifulSoup
-from steam.session import STEAM_BROWSER_USER_AGENT, parse_cookies
+from config import STEAM_CHECKOUT_HOST, STEAM_COMMUNITY_HOST, STEAM_STORE_HOST
+from steam.session import STEAM_BROWSER_USER_AGENT, cookies_for_host, parse_cookies
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _HEADERS = {"User-Agent": STEAM_BROWSER_USER_AGENT}
 def _build_cookies(cookies_raw: str) -> dict:
@@ -167,14 +169,27 @@ def _extract_country_code(page_text: str, config_data: dict = None) -> str:
     return ""
 
 
+def _require_steam_page(response, host: str, stage: str) -> None:
+    final = urlsplit(getattr(response, "url", "") or "")
+    if response.status_code == 401:
+        raise RuntimeError(f"{stage}要求登录")
+    if response.status_code != 200:
+        raise RuntimeError(f"{stage}返回 HTTP {response.status_code}")
+    if final.path.startswith("/login") or final.hostname == "login.steampowered.com":
+        raise RuntimeError(f"{stage}要求登录")
+    if final.hostname and (final.scheme != "https" or final.hostname != host):
+        raise RuntimeError(f"{stage}重定向到其他站点")
+
+
 def get_base_auth_status(cookies_raw: str, *, require_country: bool = False):
     url = f"https://store.steampowered.com/cart/?_t={int(time.time() * 1000)}"
-    cookies = _build_cookies(cookies_raw)
+    cookies = cookies_for_host(_build_cookies(cookies_raw), STEAM_STORE_HOST)
     from utils.proxy_manager import get_proxy_manager
     pm = get_proxy_manager()
     try:
         proxies = pm.get_proxies_for_request()
         resp = requests.get(url, cookies=cookies, headers=_HEADERS, proxies=proxies, verify=False, timeout=15)
+        _require_steam_page(resp, STEAM_STORE_HOST, "Steam 商店购物车")
         page_text = resp.text or ""
         jwt_token = ""
         config_data = _extract_store_user_config(page_text)
@@ -186,14 +201,17 @@ def get_base_auth_status(cookies_raw: str, *, require_country: bool = False):
         if not country_code:
             country_code = "CN"
         return jwt_token, country_code, config_data
-    except Exception as e:
-        raise RuntimeError(f"获取底层鉴权失败: {e}") from e
-def get_wallet_balance(cookies_raw: str) -> dict:
-    cookies = _build_cookies(cookies_raw)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Steam 商店购物车请求失败（{type(exc).__name__}）") from exc
+
+
+def get_wallet_balance(cookies_raw: str, *, store_cookies_raw: str | None = None) -> dict:
+    cookies = cookies_for_host(_build_cookies(cookies_raw), STEAM_COMMUNITY_HOST)
     from utils.proxy_manager import get_proxy_manager
     pm = get_proxy_manager()
     proxies = pm.get_proxies_for_request()
     unknown_currency_id = None
+    failures = []
     try:
         resp = requests.get(
             "https://steamcommunity.com/market/",
@@ -203,10 +221,11 @@ def get_wallet_balance(cookies_raw: str) -> dict:
             verify=False,
             timeout=15,
         )
+        _require_steam_page(resp, STEAM_COMMUNITY_HOST, "Steam 社区市场")
         m = re.search(r'g_rgWalletInfo\s*=\s*(\{[^;]+\})', resp.text)
         if m:
             wallet = json.loads(m.group(1))
-            if wallet.get("success") == 1 or "wallet_balance" in wallet:
+            if "wallet_balance" in wallet:
                 balance_raw  = int(wallet.get("wallet_balance", 0))
                 delayed_raw  = int(wallet.get("wallet_delayed_balance", 0))
                 total_raw    = balance_raw + delayed_raw
@@ -232,53 +251,67 @@ def get_wallet_balance(cookies_raw: str) -> dict:
                     "wallet_country": wallet_country,
                     "country_code": wallet_country,
                 }
-    except Exception:
-        pass
+        failures.append("Steam 社区市场缺少钱包数据")
+    except RuntimeError as exc:
+        failures.append(str(exc))
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        failures.append(f"Steam 社区市场请求或解析失败（{type(exc).__name__}）")
     try:
-        jwt_token, _, _ = get_base_auth_status(cookies_raw)
+        store_cookies = cookies_raw if store_cookies_raw is None else store_cookies_raw
+        if not store_cookies:
+            raise RuntimeError("缺少 Steam 商店 Cookie")
+        jwt_token, _, _ = get_base_auth_status(store_cookies)
         if jwt_token:
             api_url = (
                 "https://api.steampowered.com/IWalletService/GetWalletDetails/v1"
                 f"?access_token={jwt_token}"
             )
             resp = requests.get(api_url, headers=_HEADERS, proxies=proxies, verify=False, timeout=15)
-            if resp.status_code == 200:
-                data = resp.json().get("response", {})
-                balance_raw  = int(data.get("balance", 0))
-                delayed_raw  = int(data.get("delayed_balance", 0))
-                total_raw    = balance_raw + delayed_raw
-                currency_id  = int(data.get("currency", 0))
-                wallet_country = _normalize_country_code(
-                    data.get("country")
-                    or data.get("wallet_country")
-                    or data.get("country_code")
+            if resp.status_code != 200:
+                raise RuntimeError(f"Steam 钱包 API 返回 HTTP {resp.status_code}")
+            payload = resp.json()
+            data = payload.get("response") if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                raise RuntimeError("Steam 钱包 API 缺少钱包数据")
+            balance_raw  = int(data.get("balance", 0))
+            delayed_raw  = int(data.get("delayed_balance", 0))
+            total_raw    = balance_raw + delayed_raw
+            currency_id  = int(data.get("currency", 0))
+            wallet_country = _normalize_country_code(
+                data.get("country")
+                or data.get("wallet_country")
+                or data.get("country_code")
+            )
+            if currency_id > 0 and "balance" in data:
+                currency_info = _CURRENCY_MAP.get(currency_id)
+                if not currency_info:
+                    unknown_currency_id = currency_id
+                    raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
+                code, symbol = currency_info
+                display = (
+                    f"{symbol}{total_raw:,}"
+                    if currency_id in _NO_DIVIDE_CURRENCIES
+                    else f"{symbol}{total_raw / 100.0:.2f}"
                 )
-                if currency_id > 0:
-                    currency_info = _CURRENCY_MAP.get(currency_id)
-                    if not currency_info:
-                        if currency_id > 0:
-                            unknown_currency_id = currency_id
-                        raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
-                    code, symbol = currency_info
-                    display = (
-                        f"{symbol}{total_raw:,}"
-                        if currency_id in _NO_DIVIDE_CURRENCIES
-                        else f"{symbol}{total_raw / 100.0:.2f}"
-                    )
-                    return {
-                        "balance_raw": total_raw,
-                        "balance_display": display,
-                        "currency_code": code,
-                        "currency_symbol": symbol,
-                        "currency_id": currency_id,
-                        "wallet_country": wallet_country,
-                        "country_code": wallet_country,
-                    }
-    except Exception:
-        pass
+                return {
+                    "balance_raw": total_raw,
+                    "balance_display": display,
+                    "currency_code": code,
+                    "currency_symbol": symbol,
+                    "currency_id": currency_id,
+                    "wallet_country": wallet_country,
+                    "country_code": wallet_country,
+                }
+            failures.append("Steam 钱包 API 缺少钱包数据")
+        else:
+            failures.append("Steam 商店购物车缺少钱包鉴权信息")
+    except RuntimeError as exc:
+        failures.append(str(exc))
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        failures.append(f"Steam 钱包回退请求或解析失败（{type(exc).__name__}）")
     if unknown_currency_id is not None:
         raise RuntimeError(f"未知 Steam 钱包币种 ID: {unknown_currency_id}")
-    raise RuntimeError("无法获取 Steam 钱包余额，请确认 Cookie 有效且账户已设置钱包")
+    raise RuntimeError("无法获取 Steam 钱包余额（" + "；".join(failures) + "）")
 def extract_appid_from_url(url: str) -> str:
     m = re.search(r'/app/(\d+)', url)
     return m.group(1) if m else ""
@@ -291,7 +324,10 @@ def get_all_available_editions(app_id: str, cookies_raw: str) -> list:
     pm = get_proxy_manager()
     try:
         proxies = pm.get_proxies_for_request()
-        resp = requests.get(url, headers=headers, cookies=cookies, proxies=proxies, verify=False, timeout=15)
+        resp = requests.get(
+            url, headers=headers, cookies=cookies_for_host(cookies, STEAM_STORE_HOST),
+            proxies=proxies, verify=False, timeout=15,
+        )
         soup = BeautifulSoup(resp.text, "html.parser")
         editions = []
         seen_ids = set()
@@ -451,6 +487,8 @@ def run_gift_flow(
     friend_steamid: str,
     item_id: str,
     item_type: str,
+    *,
+    checkout_cookies_raw: str | None = None,
 ):
     """
     生成器函数，逐步执行赠礼流程，yield dict:
@@ -464,6 +502,11 @@ def run_gift_flow(
     def _success(msg):
         return {"step": total, "total": total, "msg": msg, "ok": True, "done": True}
     yield _step(0, "Init Auth Token...")
+    checkout_cookie = cookies_raw if checkout_cookies_raw is None else checkout_cookies_raw
+    checkout_fields = parse_cookies(checkout_cookie)
+    if not checkout_fields.get("sessionid") or not checkout_fields.get("steamLoginSecure"):
+        yield _fail(0, "缺少 Steam 结账登录 Cookie，请在账号管理中重新登录")
+        return
     try:
         jwt_token, country_code, _ = get_base_auth_status(cookies_raw)
     except Exception as e:
@@ -508,7 +551,9 @@ def run_gift_flow(
         yield _fail(5, f"无法解析受赠人 SteamID: {friend_steamid}")
         return
     try:
-        checkout_ok = _do_checkout(cookies_raw, country_code, giftee_account_id=giftee_account_id)
+        checkout_ok = _do_checkout(
+            checkout_cookie, country_code, giftee_account_id=giftee_account_id,
+        )
     except Exception as e:
         yield _fail(5, f"结账异常: {e}")
         return
@@ -517,8 +562,9 @@ def run_gift_flow(
     else:
         yield _fail(5, "结账失败，可能余额不足或被风控拦截")
 def _do_checkout(cookies_raw: str, country_code: str, giftee_account_id: int = 0) -> bool:
-    cookies = _build_cookies(cookies_raw)
-    session_id = cookies.get("sessionid", "")
+    raw_cookies = _build_cookies(cookies_raw)
+    session_id = raw_cookies.get("sessionid", "")
+    cookies = cookies_for_host(raw_cookies, STEAM_CHECKOUT_HOST)
     headers = {
         "User-Agent": STEAM_BROWSER_USER_AGENT,
         "Origin": "https://checkout.steampowered.com",

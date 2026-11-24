@@ -4,6 +4,7 @@ from typing import Optional
 from app.accounts import get_account, get_current_account, update_account
 from app.config_loader import get_steam_credentials
 from app.services.steam_auth import steam_id_from_cookie_str
+from config import STEAM_COMMUNITY_HOST, STEAM_STORE_HOST, steam_cookie_for_host
 
 _SETTLEMENT_CURRENCY_REGION = {
     "USD": "US",
@@ -60,7 +61,7 @@ def _region_from_settlement_currency(currency_code: str, wallet_country: str = "
 def refresh_account_region_currency(
     account_id: Optional[str] = None,
     *,
-    cookies_raw: Optional[str] = None,
+    credentials: Optional[dict] = None,
     skip_unconfigured: bool = False,
 ) -> dict:
     """Refresh Steam wallet currency and persist the matching display region.
@@ -76,7 +77,8 @@ def refresh_account_region_currency(
     aid = acc.get("id")
     checked_at = time.time()
     try:
-        cookies = cookies_raw if cookies_raw is not None else get_steam_credentials().get("cookies", "")
+        creds = credentials if credentials is not None else get_steam_credentials()
+        cookies = steam_cookie_for_host(creds, STEAM_COMMUNITY_HOST)
         if not cookies or "steamLoginSecure" not in cookies:
             if skip_unconfigured:
                 return {
@@ -88,14 +90,16 @@ def refresh_account_region_currency(
                 }
             raise RuntimeError("缺少有效 Steam Cookie，无法确认结算币种")
         expected_steam_id = str(acc.get("steam_id") or "").strip()
-        saved_steam_id = str(get_steam_credentials().get("steam_id") or "").strip()
+        saved_steam_id = str(creds.get("steam_id") or "").strip()
         actual_steam_id = steam_id_from_cookie_str(cookies) or saved_steam_id
         if expected_steam_id and actual_steam_id and expected_steam_id != actual_steam_id:
             raise RuntimeError("当前账号与已保存的 Steam Cookie 不一致，请重新验证当前账号或重新登录 Steam")
 
         from app.gift_engine import get_wallet_balance
 
-        wallet = get_wallet_balance(cookies)
+        wallet = get_wallet_balance(
+            cookies, store_cookies_raw=steam_cookie_for_host(creds, STEAM_STORE_HOST),
+        )
         currency_code = (wallet.get("currency_code") or "").strip().upper()
         if not currency_code:
             raise RuntimeError("Steam 未返回钱包结算币种")
