@@ -152,11 +152,17 @@ def main() -> None:
         try:
             webview.create_window("aetherswap", local_url, width=1280, height=800, zoomable=True, maximized=True)
             webview.start()
+        except Exception as exc:
+            print(f"桌面窗口启动失败，改用系统浏览器: {exc}")
+        else:
+            if sys.platform == "win32":
+                from app.api import shutdown_process
+
+                shutdown_process()
+                return
             print(f"窗口已关闭，后端仍在运行。浏览器打开 {local_url} 可继续查看状态。按 Ctrl+C 退出。")
             _wait_for_server_thread(thread)
             return
-        except Exception as exc:
-            print(f"桌面窗口启动失败，改用系统浏览器: {exc}")
     elif webview_error:
         print(f"未启用内嵌桌面窗口，改用系统浏览器: {webview_error}")
 

@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from app.services.iflow_client import fetch_iflow_rows as _fetch_iflow_rows
-from app.state import get_purchases, set_status
+from app.state import PAYMENT_POLL_TIMEOUT_SECONDS, get_purchases, set_status
 from app.strategy_engine import evaluate_strategy_runtime_modules, is_strategy_module_enabled
 from app.services.steam_client import SteamClient
 from steam.request_policy import (
@@ -1111,14 +1111,14 @@ def _do_payment_notify_and_wait(
     is_stop_requested: callable,
     log_fn: Optional[Callable[[str, str], None]],
     on_entering_payment: Optional[Callable[[], None]] = None,
-    buff_client: Optional[Any] = None,
-    goods_id: int = 0,
-    start_time: float = 0.0,
-    is_batch: bool = False,
+    payment_checker: Optional[Callable[[], bool]] = None,
+    is_shutdown_requested: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """Handle notification and wait for user payment confirmation.
-    Returns True if user confirmed, False on cancel/timeout/stop.
-    """
+    """等待手动、邮件或 BUFF 只读查询确认付款。"""
+    started = time.monotonic()
+    finished = threading.Event()
+    confirmation_lock = threading.Lock()
+    shutdown_requested = is_shutdown_requested or (lambda: False)
     name = item.get("name", "")
     set_pending_payment({
         "pay_url": pay_url,
@@ -1162,129 +1162,59 @@ def _do_payment_notify_and_wait(
         email_user = (notify_cfg.get("email_user") or "").strip()
         email_pass = (notify_cfg.get("email_pass") or "").strip()
         timeout_sec = int(notify_cfg.get("email_timeout_seconds", 300))
-        auto_detect = notify_cfg.get("auto_detect_payment", True)
-        auto_detect_done = threading.Event()
-        auto_detect_errors: List[BuffWriteResultUnknown] = []
+        wait_kwargs = {}
+        if payment_checker is not None and notify_cfg.get("auto_detect_payment", True):
+            last_read_failed = False
+
+            def _check_payment() -> bool:
+                nonlocal last_read_failed
+                try:
+                    paid = payment_checker() is True
+                except (BuffAuthExpired, BuffRequestBlocked):
+                    raise
+                except Exception as exc:
+                    if not last_read_failed and log_fn:
+                        log_fn(f"[Buff]   → 付款查询暂时失败（{type(exc).__name__}），稍后重试", "warn")
+                    last_read_failed = True
+                    return False
+                last_read_failed = False
+                if paid and log_fn:
+                    log_fn("[Buff]   → BUFF 已确认付款成功", "info")
+                return paid
+
+            wait_kwargs["payment_checker"] = _check_payment
+            timeout_sec = max(0.0, PAYMENT_POLL_TIMEOUT_SECONDS - (time.monotonic() - started))
+            if log_fn:
+                log_fn("[Buff]   → 每 5 秒查询付款状态，最多等待 5 分钟；也可手动确认", "info")
 
         if email_user and email_pass:
             def _email_waiter() -> None:
-                res = wait_email_command(config, timeout_seconds=timeout_sec, is_stop_requested=is_stop_requested, log_fn=log_fn)
-                if not auto_detect_done.is_set():
-                    auto_detect_done.set()
-                    confirm_payment(res == "success")
-            t = threading.Thread(target=_email_waiter, daemon=True)
-            t.start()
+                result = wait_email_command(
+                    config,
+                    timeout_seconds=timeout_sec,
+                    is_stop_requested=lambda: finished.is_set() or shutdown_requested(),
+                    log_fn=log_fn,
+                )
+                with confirmation_lock:
+                    if not finished.is_set() and not shutdown_requested() and result in {"success", "fail"}:
+                        confirm_payment(result == "success")
 
-        if auto_detect and buff_client and goods_id > 0:
-            def _auto_detect_waiter() -> None:
-                if log_fn:
-                    log_fn(
-                        f"[Buff]   → 自动检测开启，等待15秒后开始轮询支付状态 (order_id={order_id})",
-                        "info",
-                    )
-                wait_start = time.time()
-                while time.time() - wait_start < 15:
-                    if auto_detect_done.is_set() or is_stop_requested():
-                        return
-                    time.sleep(1)
+            threading.Thread(target=_email_waiter, daemon=True).start()
 
-                consecutive_misses = 0
-                poll_count = 0
-                while not auto_detect_done.is_set() and not is_stop_requested():
-                    poll_count += 1
-                    try:
-                        result = buff_client.check_payment_status(
-                            order_id=order_id,
-                            goods_id=goods_id,
-                            start_time=start_time,
-                            is_batch=is_batch,
-                        )
-                        if log_fn:
-                            log_fn(
-                                f"[Buff]   → 自动检测轮询#{poll_count} order_id={order_id} 结果={result}",
-                                "debug",
-                            )
-                            getter = getattr(
-                                buff_client,
-                                "get_last_payment_status_debug",
-                                None,
-                            )
-                            status_debug = getter() if callable(getter) else ""
-                            if status_debug:
-                                log_fn(
-                                    f"[Buff]   → 自动检测匹配诊断: {status_debug}",
-                                    "debug",
-                                )
-                        if result is True:
-                            if log_fn:
-                                log_fn("[Buff]   → 自动检测：订单已付款！", "info")
-                            if not auto_detect_done.is_set():
-                                auto_detect_done.set()
-                                confirm_payment(True)
-                            return
-                        if result is False:
-                            if log_fn:
-                                log_fn("[Buff]   → 自动检测：订单已被取消", "warn")
-                            if not auto_detect_done.is_set():
-                                auto_detect_done.set()
-                                confirm_payment(False)
-                            return
-                        if result == "NOT_FOUND":
-                            consecutive_misses += 1
-                            if log_fn:
-                                log_fn(
-                                    f"[Buff]   → 自动检测：未在历史列表找到订单 ({consecutive_misses})，继续等待历史状态确认",
-                                    "debug",
-                                )
-                            if consecutive_misses >= 5 and log_fn:
-                                log_fn(
-                                    "[Buff]   → 连续5次未找到该订单状态，保持待确认，不自动判失败",
-                                    "warn",
-                                )
-                        else:
-                            consecutive_misses = 0
-                    except BuffWriteResultUnknown as exc:
-                        auto_detect_errors.append(exc)
-                        if log_fn:
-                            log_fn(
-                                f"[Buff]   → 自动检测写请求结果未知: {exc}，已停止后续 BUFF 写请求",
-                                "warn",
-                            )
-                        if not auto_detect_done.is_set():
-                            auto_detect_done.set()
-                            confirm_payment(False)
-                        return
-                    except (BuffAuthExpired, BuffRequestBlocked) as exc:
-                        if log_fn:
-                            log_fn(
-                                f"[Buff]   → 自动检测被认证或请求策略阻止: {exc}，请手动确认",
-                                "warn",
-                            )
-                        return
-                    except Exception as exc:
-                        if log_fn:
-                            log_fn(f"[Buff]   → 自动检测异常: {exc}", "debug")
-
-                    for _ in range(30):
-                        if auto_detect_done.is_set() or is_stop_requested():
-                            return
-                        time.sleep(1)
-
-            threading.Thread(target=_auto_detect_waiter, daemon=True).start()
-
-        ok = wait_payment_confirm(timeout_seconds=timeout_sec)
-        if auto_detect_errors:
-            raise auto_detect_errors[0]
+        wait_kwargs["timeout_seconds"] = timeout_sec
+        if _supports_keyword_argument(wait_payment_confirm, "stop_on_request"):
+            wait_kwargs["stop_on_request"] = False
+        if _supports_keyword_argument(wait_payment_confirm, "is_abort_requested"):
+            wait_kwargs["is_abort_requested"] = shutdown_requested
+        ok = wait_payment_confirm(**wait_kwargs)
         if log_fn:
-            log_fn(
-                f"[Buff]   → 用户付款确认最终结果={'成功' if ok else '取消/失败'}",
-                "info",
-            )
+            log_fn(f"[Buff]   → 付款确认={'成功' if ok else '取消、超时或未确认'}", "info")
         return ok
     finally:
-        if "auto_detect_done" in locals():
-            auto_detect_done.set()
+        with confirmation_lock:
+            finished.set()
         set_pending_payment(None)
+
 def _do_batch_wait_finalize_and_append(
     buff_client: Any,
     item: Dict[str, Any],
@@ -1306,14 +1236,17 @@ def _do_batch_wait_finalize_and_append(
     market_price: Optional[float] = None,
     on_entering_payment: Optional[Callable[[], None]] = None,
     pay_type: str = "wechat",
+    is_shutdown_requested: Optional[Callable[[], bool]] = None,
 ) -> Optional[float]:
+    check_paid = getattr(buff_client, "is_batch_paid", None)
     ok = _do_payment_notify_and_wait(
         item, config, unit_price, num, pay_url, pay_type, batch_id, acc,
         set_pending_payment, wait_payment_confirm, confirm_payment,
         is_stop_requested, log_fn, on_entering_payment,
-        buff_client=buff_client, goods_id=goods_id, start_time=time.time(), is_batch=True
+        payment_checker=(lambda: check_paid(batch_id, game_buff)) if callable(check_paid) else None,
+        is_shutdown_requested=is_shutdown_requested,
     )
-    if is_stop_requested() or not ok:
+    if not ok:
         update_checkout(
             expected_intent_id=checkout_intent_id,
             stage="batch_created_pending",
@@ -1553,14 +1486,17 @@ def _do_wait_payment_and_append(
     sell_order_id: str = "",
     market_price: Optional[float] = None,
     on_entering_payment: Optional[Callable[[], None]] = None,
+    is_shutdown_requested: Optional[Callable[[], bool]] = None,
 ) -> Optional[float]:
+    check_paid = getattr(buff_client, "is_order_paid", None)
     ok = _do_payment_notify_and_wait(
         item, config, unit_price, num, pay_url, pay_type, order_id, acc,
         set_pending_payment, wait_payment_confirm, confirm_payment,
         is_stop_requested, log_fn, on_entering_payment,
-        buff_client=buff_client, goods_id=goods_id, start_time=time.time(), is_batch=False
+        payment_checker=(lambda: check_paid(order_id, game_buff)) if callable(check_paid) else None,
+        is_shutdown_requested=is_shutdown_requested,
     )
-    if is_stop_requested() or not ok:
+    if not ok:
         return None
     if market_price is None:
         mhn = (item.get("steam_market_name") or item.get("name") or "").strip()
@@ -1585,37 +1521,41 @@ def _do_wait_payment_and_append(
         order_id=str(order_id),
         reason="订单已写入本地交易记录",
     )
-    try:
-        if buff_client.ask_seller_to_send(order_id, game_buff) and log_fn:
-            log_fn("[Buff]   → 已提醒卖家发货，请留意 Steam 报价", "info")
-        elif log_fn:
-            log_fn("[Buff]   → 提醒卖家发货未成功（可稍后在订单页手动催发货）", "warn")
-    except (BuffAuthExpired, BuffRequestBlocked) as exc:
-        resolve_checkout(
-            "single_purchase_recorded_shipping_prompt_blocked",
-            expected_intent_id=checkout_intent_id,
-        )
-        _mark_committed(exc, unit_price * num)
-        raise
-    except Exception as exc:
-        update_checkout(
-            expected_intent_id=checkout_intent_id,
-            stage="shipping_reminder_unknown",
-            order_id=str(order_id),
-            reason=f"{type(exc).__name__}: {exc}",
-            last_error_type=type(exc).__name__,
-        )
-        if log_fn:
-            log_fn(
-                f"[Buff]   → 成交已记录；提醒卖家发货结果未知 ({type(exc).__name__})，已停止后续 BUFF 写请求",
-                "warn",
+    ask_seller = getattr(buff_client, "ask_seller_to_send", None)
+    if callable(ask_seller):
+        try:
+            if ask_seller(order_id, game_buff) and log_fn:
+                log_fn("[Buff]   → 已提醒卖家发货，请留意 Steam 报价", "info")
+            elif log_fn:
+                log_fn("[Buff]   → 提醒卖家发货未成功（可稍后在订单页手动催发货）", "warn")
+        except (BuffAuthExpired, BuffRequestBlocked) as exc:
+            resolve_checkout(
+                "single_purchase_recorded_shipping_prompt_blocked",
+                expected_intent_id=checkout_intent_id,
             )
-        halted = PurchaseWriteResultUnknown(
-            "成交已记录，但提醒卖家发货的写请求结果未知",
-            order_id=str(order_id),
-        )
-        _mark_committed(halted, unit_price * num)
-        raise halted from exc
+            _mark_committed(exc, unit_price * num)
+            raise
+        except Exception as exc:
+            update_checkout(
+                expected_intent_id=checkout_intent_id,
+                stage="shipping_reminder_unknown",
+                order_id=str(order_id),
+                reason=f"{type(exc).__name__}: {exc}",
+                last_error_type=type(exc).__name__,
+            )
+            if log_fn:
+                log_fn(
+                    f"[Buff]   → 成交已记录；提醒卖家发货结果未知 ({type(exc).__name__})，已停止后续 BUFF 写请求",
+                    "warn",
+                )
+            halted = PurchaseWriteResultUnknown(
+                "成交已记录，但提醒卖家发货的写请求结果未知",
+                order_id=str(order_id),
+            )
+            _mark_committed(halted, unit_price * num)
+            raise halted from exc
+    elif log_fn:
+        log_fn("[Buff]   → 当前 BUFF 客户端不支持自动催发货", "warn")
     resolve_checkout(
         "single_purchase_recorded",
         expected_intent_id=checkout_intent_id,
@@ -1638,6 +1578,7 @@ def lock_and_confirm_payment(
     log_fn: Optional[Callable[[str, str], None]] = None,
     on_entering_payment: Optional[Callable[[], None]] = None,
     is_time_allowed: Optional[Callable[[], bool]] = None,
+    is_shutdown_requested: Optional[Callable[[], bool]] = None,
 ) -> Optional[float]:
     buff_cfg = config.get("buff", {})
     game_buff = buff_cfg.get("game", "csgo")
@@ -1936,6 +1877,11 @@ def lock_and_confirm_payment(
             return False
 
     def _try_single_buy() -> _PurchaseAttempt:
+        if is_stop_requested():
+            return _PurchaseAttempt(
+                _PurchaseAttemptStatus.FAILED,
+                reason="停止指令已生效，未发送锁单请求",
+            )
         plan_failure = _prepare_purchase_plan()
         if plan_failure is not None:
             return plan_failure
@@ -2012,6 +1958,15 @@ def lock_and_confirm_payment(
                     log_fn(
                         f"[Buff]   → 锁单 order_id={o.get('id')} price={o.get('price')}",
                         "info",
+                    )
+                if is_stop_requested():
+                    resolve_checkout(
+                        "stop_requested_before_write",
+                        expected_intent_id=checkout_intent_id,
+                    )
+                    return _PurchaseAttempt(
+                        _PurchaseAttemptStatus.FAILED,
+                        reason="停止指令已生效，未发送锁单请求",
                     )
                 try:
                     lock_order = buff_client.lock_and_get_pay_url
@@ -2149,48 +2104,30 @@ def lock_and_confirm_payment(
             ),
             reason="订单已创建，等待付款确认",
         )
-        try:
-            paid = _do_wait_payment_and_append(
-                buff_client,
-                item,
-                config,
-                p,
-                1,
-                goods_id,
-                pay_url,
-                result.get("pay_type") or "alipay",
-                order_id,
-                checkout_intent_id,
-                acc,
-                set_pending_payment,
-                wait_payment_confirm,
-                confirm_payment,
-                is_stop_requested,
-                append_purchase,
-                log_fn,
-                game_buff,
-                sell_order_id=str(o.get("id") or ""),
-                market_price=ref_price,
-                on_entering_payment=on_entering_payment,
-            )
-        except BuffWriteResultUnknown as exc:
-            update_checkout(
-                expected_intent_id=checkout_intent_id,
-                stage="payment_probe_unknown",
-                order_id=order_id,
-                reason=str(exc) or "自动支付检测写请求结果未知",
-                last_error_type=type(exc).__name__,
-            )
-            if log_fn:
-                log_fn(
-                    f"[Buff]   → 自动支付检测写请求结果未知: {exc}",
-                    "warn",
-                )
-            return _PurchaseAttempt(
-                _PurchaseAttemptStatus.UNKNOWN_AFTER_SEND,
-                reason=str(exc) or "自动支付检测写请求结果未知",
-                order_id=order_id,
-            )
+        paid = _do_wait_payment_and_append(
+            buff_client,
+            item,
+            config,
+            p,
+            1,
+            goods_id,
+            pay_url,
+            result.get("pay_type") or "alipay",
+            order_id,
+            checkout_intent_id,
+            acc,
+            set_pending_payment,
+            wait_payment_confirm,
+            confirm_payment,
+            is_stop_requested,
+            append_purchase,
+            log_fn,
+            game_buff,
+            sell_order_id=str(o.get("id") or ""),
+            market_price=ref_price,
+            on_entering_payment=on_entering_payment,
+            is_shutdown_requested=is_shutdown_requested,
+        )
         if paid is None:
             update_checkout(
                 expected_intent_id=checkout_intent_id,
@@ -2210,6 +2147,11 @@ def lock_and_confirm_payment(
         )
 
     def _try_batch_buy() -> _PurchaseAttempt:
+        if is_stop_requested():
+            return _PurchaseAttempt(
+                _PurchaseAttemptStatus.FAILED,
+                reason="停止指令已生效，未发送批量锁单请求",
+            )
         if getattr(buff_client, "supports_batch_buy", True) is False:
             return _PurchaseAttempt(
                 _PurchaseAttemptStatus.SAFE_TO_FALLBACK,
@@ -2272,6 +2214,15 @@ def lock_and_confirm_payment(
                         reason="批次已创建，正在获取支付链接",
                     )
 
+                if is_stop_requested():
+                    resolve_checkout(
+                        "stop_requested_before_write",
+                        expected_intent_id=checkout_intent_id,
+                    )
+                    return _PurchaseAttempt(
+                        _PurchaseAttemptStatus.FAILED,
+                        reason="停止指令已生效，未发送批量锁单请求",
+                    )
                 try:
                     create_batch = buff_client.try_batch_buy
                     if _supports_keyword_argument(create_batch, "on_created"):
@@ -2427,6 +2378,7 @@ def lock_and_confirm_payment(
                 market_price=ref_price,
                 on_entering_payment=on_entering_payment,
                 pay_type=str(batch_result.get("pay_type") or "wechat"),
+                is_shutdown_requested=is_shutdown_requested,
             )
         except BuffWriteResultUnknown as e:
             update_checkout(

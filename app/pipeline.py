@@ -194,6 +194,7 @@ def _process_deals_for_target(
             checkout_kwargs = {
                 "log_fn": buff_log,
                 "on_entering_payment": on_entering_payment,
+                "is_shutdown_requested": is_shutdown_pending,
             }
             if is_time_allowed is not None:
                 checkout_kwargs["is_time_allowed"] = time_window_is_open
@@ -242,9 +243,6 @@ def _process_deals_for_target(
                 ctx.set_status("error", "BUFF_POST_COMMIT_HALT")
             return acc, bought, True
 
-        if ctx.is_stop_requested():
-            ctx.set_status("stopped", "已停止")
-            return acc, bought, True
         if paid is TIME_WINDOW_CLOSED:
             ctx.log("发送购买请求前时间窗已关闭，本件未下单", "info", category="pipeline")
             return acc, bought, TIME_WINDOW_CLOSED
@@ -266,6 +264,9 @@ def _process_deals_for_target(
             ctx.log("二次验证未通过，跳过本件", "warn", category="buff")
             continue
         if paid is None:
+            if ctx.is_stop_requested():
+                ctx.set_status("stopped", "已停止")
+                return acc, bought, True
             key = chosen.get("goods_id")
             if key is not None:
                 failed_goods_ids.add(key)
@@ -277,6 +278,10 @@ def _process_deals_for_target(
         bought += 1
         ctx.set_status("running", "CHECKOUT_PENDING", progress_done=bought, progress_item=chosen.get("name", ""))
         ctx.log(f"已确认付款 本笔={paid:.2f} 累计={acc:.2f}/{target}", "info", category="buff")
+        if ctx.is_stop_requested():
+            ctx.log("停止指令已生效；当前订单已完成对账，不再创建新订单", "info", category="pipeline")
+            ctx.set_status("stopped", "已停止")
+            return acc, bought, True
         if acc >= target:
             break
         ctx.debug("下一件将重新按 SteamDT 顺序试稳定性")
@@ -287,7 +292,6 @@ def _process_deals_for_target(
 
 def _run_pipeline(config: dict) -> None:
     state = get_state()
-    state.clear_stop()
     supplied_config = config if isinstance(config, dict) else {}
     cfg = apply_strategy_to_config(
         _validate_ranges(validate_and_fill(merge(DEFAULTS, supplied_config))),
@@ -553,7 +557,8 @@ def is_shutdown_pending() -> bool:
 
 def mark_shutdown_pending() -> None:
     global _shutdown_pending
-    _shutdown_pending = True
+    with _pipeline_start_lock:
+        _shutdown_pending = True
 
 
 @contextmanager
@@ -600,6 +605,14 @@ def is_pipeline_running() -> bool:
         return _pipeline_thread is not None and _pipeline_thread.is_alive()
 
 
+def request_pipeline_stop() -> bool:
+    with _pipeline_start_lock:
+        if not is_pipeline_running():
+            return False
+        get_state().request_stop(mark_pipeline_stopping=True)
+        return True
+
+
 def _run_pipeline_guarded(config: dict) -> None:
     global _pipeline_thread
     try:
@@ -620,12 +633,15 @@ def _run_pipeline_guarded(config: dict) -> None:
         )
         state.set_status("error", "PIPELINE_UNEXPECTED_ERROR")
     finally:
-        state = get_state()
-        get_status = getattr(state, "get_status", None)
-        status = get_status() if callable(get_status) else {}
-        if status.get("status") == "running" and status.get("step") == "STARTING":
-            state.set_status("idle", "")
         with _pipeline_start_lock:
+            state = get_state()
+            get_status = getattr(state, "get_status", None)
+            status = get_status() if callable(get_status) else {}
+            if status.get("status") == "running":
+                if state.is_stop_requested():
+                    state.set_status("stopped", "已停止")
+                elif status.get("step") == "STARTING":
+                    state.set_status("idle", "")
             _pipeline_thread = None
 
 
@@ -726,7 +742,9 @@ def start_pipeline(
                 # Mark activity while holding the same auth/activity slots used
                 # by login and background reads. No request can slip through
                 # the acknowledgement -> STARTING transition.
-                get_state().set_status("running", "STARTING")
+                state = get_state()
+                state.clear_stop()
+                state.set_status("running", "STARTING")
                 t = threading.Thread(
                     target=_run_pipeline_guarded,
                     args=(config,),

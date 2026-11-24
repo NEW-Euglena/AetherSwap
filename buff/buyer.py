@@ -178,6 +178,7 @@ def _html_looks_like_login(text: str) -> bool:
 # "Alipay - credit card/Huabei" channel and must not be used as the default.
 PAY_METHOD_ALIPAY = 49
 PAY_METHOD_WECHAT = 6
+API_BILL_ORDER_INFO = "https://buff.163.com/api/market/bill_order/batch/info"
 API_HISTORY = "https://buff.163.com/api/market/buy_order/history"
 API_USER_INFO = "https://buff.163.com/account/api/user/info/v2"
 API_SELL_ORDER = "https://buff.163.com/api/market/goods/sell_order"
@@ -203,84 +204,6 @@ def _parse_cookies(cookie_str: str) -> dict:
     return out
 def _csrf(cookies_dict: dict) -> str:
     return cookies_dict.get("csrf_token", "").strip('"')
-def _normalize_timestamp(value) -> Optional[float]:
-    try:
-        ts = float(value)
-    except (TypeError, ValueError):
-        return None
-    if ts > 10_000_000_000:
-        ts = ts / 1000.0
-    return ts
-def _nested_dicts(item: dict) -> list:
-    out = [item]
-    for key in ("goods_info", "goods", "item", "asset", "sell_order"):
-        val = item.get(key)
-        if isinstance(val, dict):
-            out.append(val)
-    for key in ("items", "goods_list", "items_to_trade"):
-        val = item.get(key)
-        if isinstance(val, list):
-            out.extend(x for x in val if isinstance(x, dict))
-    return out
-def _extract_order_ids(item: dict) -> set:
-    keys = (
-        "id", "order_id", "bill_order_id", "bill_orderid", "billOrderId",
-        "orderId", "batch_buy_id", "batch_id",
-    )
-    ids = set()
-    for d in _nested_dicts(item):
-        for key in keys:
-            raw = d.get(key)
-            if raw is not None and str(raw).strip():
-                ids.add(str(raw).strip())
-    return ids
-def _extract_goods_ids(item: dict) -> set:
-    keys = ("goods_id", "goodsId", "goodsid")
-    ids = set()
-    for i, d in enumerate(_nested_dicts(item)):
-        candidate_keys = keys if i == 0 else keys + ("id",)
-        for key in candidate_keys:
-            raw = d.get(key)
-            if raw is None:
-                continue
-            try:
-                ids.add(str(int(raw)))
-            except (TypeError, ValueError):
-                s = str(raw).strip()
-                if s:
-                    ids.add(s)
-    return ids
-def _extract_created_at(item: dict) -> Optional[float]:
-    for d in _nested_dicts(item):
-        for key in ("created_at", "createdAt", "create_time", "createTime", "created_time"):
-            ts = _normalize_timestamp(d.get(key))
-            if ts is not None:
-                return ts
-    return None
-def _normalize_order_state(raw: str) -> str:
-    return str(raw or "").strip().upper().replace("-", "_")
-def _short_debug_value(value, max_len: int = 80) -> str:
-    s = str(value or "")
-    if len(s) <= max_len:
-        return s
-    return s[:max_len - 3] + "..."
-def _format_payment_candidate_debug(item: dict, query_state: str, order_id: Optional[str], goods_id: int, start_time: float) -> str:
-    order_ids = sorted(_extract_order_ids(item))
-    goods_ids = sorted(_extract_goods_ids(item))
-    created_at = _extract_created_at(item)
-    order_match = bool(order_id and str(order_id) in order_ids)
-    goods_match = str(goods_id) in goods_ids
-    time_match = created_at is not None and created_at >= (start_time - 30)
-    raw_state = item.get("state") or item.get("status") or ""
-    created_text = "" if created_at is None else f"{created_at:.0f}"
-    order_ids_text = ",".join(_short_debug_value(x, 32) for x in order_ids[:3])
-    goods_ids_text = ",".join(_short_debug_value(x, 24) for x in goods_ids[:3])
-    return (
-        f"query_state={query_state or '<empty>'} raw_state={_short_debug_value(raw_state, 32)} "
-        f"order_ids=[{order_ids_text}] goods_ids=[{goods_ids_text}] created_at={created_text} "
-        f"order_match={order_match} goods_match={goods_match} time_match={time_match}"
-    )
-
 def _normalize_server_identifier(value) -> str:
     """Accept only scalar, non-empty IDs from successful write responses."""
 
@@ -326,8 +249,6 @@ class BuffBuyer:
         self.csrf_token = _csrf(self.cookies_dict)
         self.pay_method = pay_method
         self.use_ssl = use_ssl
-        self.last_payment_status_debug = ""
-        self._payment_status_poll_counts = {}
         self._seller_send_confirmed_order_ids = set()
         self._seller_send_unknown_order_ids = set()
         self.session = session if session is not None else requests.Session()
@@ -742,173 +663,45 @@ class BuffBuyer:
             logger.exception("检查订单失败: %s", e)
         return False
 
-    def check_payment_status(self, order_id: Optional[str], goods_id: int, start_time: float, is_batch: bool, game: str = "csgo") -> Optional[bool]:
-        """
-        Check the status of a specific order or batch in the history list.
-        Returns:
-            True: if paid (wait_send, wait_receive, success)
-            False: if cancelled (cancel)
-            None: if unpaid (wait_pay/paying)
-            "NOT_FOUND": if not found (for retry tolerance)
-
-        检测策略：
-        - 单件订单只信任 buy_order/history 中的明确状态，避免把支付页过期/取消误判成已付款。
-        - 批量订单只以服务端批次状态为付款依据，核销前再次验证。
-        """
-        self.last_payment_status_debug = ""
-        if is_batch:
-            if not order_id:
-                return "NOT_FOUND"
-            response = self._make_request(
-                "GET", API_BATCH_CHECK_STATE,
-                params={"batch_buy_id": str(order_id)},
-                headers={"Referer": f"https://buff.163.com/goods/{goods_id}?from=market"},
-            )
-            data = response.get("data")
-            state = data.get("state") if isinstance(data, dict) else None
-            self.last_payment_status_debug = f"batch_id={order_id} state={state} code={response.get('code')}"
-            return True if response.get("code") == "OK" and str(state) == "2" else None
-
-        poll_key = (str(order_id or ""), str(goods_id), bool(is_batch), game)
-        poll_count = self._payment_status_poll_counts.get(poll_key, 0) + 1
-        self._payment_status_poll_counts[poll_key] = poll_count
-        full_scan = poll_count == 1 or poll_count % 4 == 0
-        if full_scan:
-            history_states = ("", "wait_pay", "wait_send", "wait_receive", "success", "cancel")
-        else:
-            history_states = ("", "wait_pay", "wait_send")
-        history_items = []
-        history_counts = {}
-        seen = set()
-        for query_state in history_states:
-            params = {
-                "game": game,
-                "page_num": "1",
-                "page_size": "50",
-                "state": query_state,
-                "_": str(int(time.time() * 1000)),
-            }
-            # Note: BuffVerificationRequired will be automatically raised by _make_request if triggered.
-            res = self._make_request("GET", API_HISTORY, params=params)
-            items = res.get("data", {}).get("items", [])
-            if not isinstance(items, list):
-                history_counts[query_state or "<empty>"] = f"non_list:{type(items).__name__}"
-                continue
-            history_counts[query_state or "<empty>"] = len(items)
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                ids = tuple(sorted(_extract_order_ids(item)))
-                dedupe_key = (query_state, ids, item.get("created_at"), item.get("goods_id"))
-                if dedupe_key in seen:
-                    continue
-                seen.add(dedupe_key)
-                history_items.append((item, query_state))
-        
-        paid_states = {
-            "WAIT_SEND", "WAIT_RECEIVE", "TO_DELIVER", "TO_SEND", "WAIT_DELIVER", "WAIT_DELIVERY",
-            "SUCCESS", "SUCCESSFUL", "DONE", "FINISHED", "COMPLETE", "COMPLETED", "PAID",
-        }
-        unpaid_states = {"PAYING", "WAIT_PAY", "UNPAID", "INIT"}
-        cancelled_states = {"FAIL", "CANCEL", "CANCELLED", "CLOSED"}
-        found_any = False
-        has_paid = False
-        has_cancelled = False
-        has_unpaid = False
-        has_unknown = False
-        has_paying_order_match = False
-        matched_debug = []
-
-        for item, query_state in history_items:
-            order_ids = _extract_order_ids(item)
-            order_id_match = bool(order_id and str(order_id) in order_ids)
-            goods_id_match = str(goods_id) in _extract_goods_ids(item)
-            item_created_at = _extract_created_at(item)
-            time_match = item_created_at is not None and item_created_at >= (start_time - 30)
-            match = order_id_match or (goods_id_match and time_match)
-
-            if match:
-                found_any = True
-                matched_debug.append(_format_payment_candidate_debug(item, query_state, order_id, goods_id, start_time))
-                state = _normalize_order_state(item.get("state") or item.get("status") or query_state)
-                if state in cancelled_states:
-                    has_cancelled = True
-                elif state in paid_states:
-                    has_paid = True
-                elif state in unpaid_states:
-                    has_unpaid = True
-                    if state == "PAYING" and order_id_match:
-                        has_paying_order_match = True
-                else:
-                    has_unknown = True
-
-        if has_cancelled:
-            self.last_payment_status_debug = "matched_cancelled: " + " | ".join(matched_debug[:5])
+    def is_order_paid(self, order_id: str, game: str = "csgo") -> bool:
+        """按 BUFF 收银台的状态规则确认这笔订单。"""
+        order_id = _normalize_server_identifier(order_id)
+        if not order_id:
             return False
-
-        if found_any:
-            self.last_payment_status_debug = "matched: " + " | ".join(matched_debug[:5])
-            if has_paid and not has_unpaid:
-                return True
-            if not is_batch and order_id and has_paying_order_match:
-                try:
-                    still_waiting = self._check_page_pay_status(str(order_id), game)
-                    if still_waiting is False:
-                        seller_send_ok = self._confirm_single_order_by_seller_send(
-                            str(order_id), game
-                        )
-                        self.last_payment_status_debug += (
-                            f" page_pay_still_waiting={still_waiting} "
-                            f"seller_send_accepted={seller_send_ok}"
-                        )
-                        if seller_send_ok is True:
-                            return True
-                        if seller_send_ok is False:
-                            return False
-                    else:
-                        self.last_payment_status_debug += (
-                            f" page_pay_still_waiting={still_waiting}"
-                        )
-                except (BuffAuthExpired, BuffRequestBlocked, BuffWriteResultUnknown):
-                    raise
-                except Exception as e:
-                    self.last_payment_status_debug += f" page_pay_error={type(e).__name__}: {e}"
-            return None
-
-        sample_debug = [
-            _format_payment_candidate_debug(item, query_state, order_id, goods_id, start_time)
-            for item, query_state in history_items[:5]
-        ]
-        self.last_payment_status_debug = (
-            f"not_found history_counts={history_counts} target_order_id={_short_debug_value(order_id, 40)} "
-            f"target_goods_id={goods_id} start_time={start_time:.0f} samples="
-            + (" | ".join(sample_debug) if sample_debug else "[]")
+        response = self._make_request(
+            "GET", API_BILL_ORDER_INFO,
+            params={"bill_orders": order_id, "game": game, "_": str(int(time.time() * 1000))},
+            headers={"Referer": f"https://buff.163.com/market/buy_order/history?game={game}"},
         )
-        return "NOT_FOUND"
+        data = response.get("data")
+        items = data.get("items") if isinstance(data, dict) else None
+        if response.get("code") != "OK" or not isinstance(items, list) or len(items) != 1:
+            return False
+        item = items[0]
+        if not isinstance(item, dict) or _normalize_server_identifier(item.get("id")) != order_id:
+            return False
+        state = item.get("state")
+        mode, progress = str(item.get("mode")), str(item.get("progress"))
+        if state == "FAIL" or progress in {"104", "105", "106"}:
+            return False
+        return (
+            state == "SUCCESS"
+            or (mode in {"2", "5"} and state == "TO_DELIVER")
+            or (mode in {"5", "8"} and progress in {"305", "309"})
+            or (mode == "7" and progress == "202")
+        )
 
-    def _check_page_pay_status(self, order_id: str, game: str = "csgo") -> bool:
-        """
-        【单件订单副轨】通过 bill_order/page_pay 接口查询订单是否仍在等待付款。
-        Returns:
-            True  → 订单仍处于待付款状态（接口返回有效倒计时）
-            False → 订单已离开待付款状态（接口返回非 OK 或无 pay_expire_timeout）
-        """
-        params = {
-            "bill_order_id": str(order_id),
-            "_": str(int(time.time() * 1000)),
-        }
-        h = {
-            "Referer": f"https://buff.163.com/market/buy_order/history?game={game}",
-        }
-        res = self._make_request("GET", API_PAGE_PAY, params=params, headers=h)
-        if res.get("code") != "OK":
-            # 接口返回非 OK，说明订单已不在待付款状态
-            return False
-        data = res.get("data", {})
-        # 没有 pay_expire_timeout 字段，视为订单已离开待付款状态
-        if not data or not data.get("pay_expire_timeout"):
-            return False
-        return True  # 接口仍返回有效付款信息，订单还在等待
+    def is_batch_paid(self, batch_id: str, game: str = "csgo") -> bool:
+        context = self._require_batch_context(batch_id)
+        if context["game"] != game:
+            raise BuffRequestBlocked("BUFF 批次与当前游戏不匹配")
+        response = self._make_request(
+            "GET", API_BATCH_CHECK_STATE,
+            params={"batch_buy_id": str(batch_id), "_": str(int(time.time() * 1000))},
+            headers={"Referer": f"https://buff.163.com/goods/{context['goods_id']}?from=market"},
+        )
+        data = response.get("data")
+        return response.get("code") == "OK" and isinstance(data, dict) and str(data.get("state")) == "2"
 
     def get_sell_orders(self, goods_id: int, game: str = "csgo") -> Optional[list]:
         params = {
@@ -1552,13 +1345,7 @@ class BuffBuyer:
                 or len(context["orders"]) != num or context["attempted"]):
             raise BuffRequestBlocked("BUFF 批次参数已改变或已开始核销，请先核对订单")
         context["paid"] = False
-        response = self._make_request(
-            "GET", API_BATCH_CHECK_STATE, params={"batch_buy_id": str(batch_id)},
-            headers={"Referer": f"https://buff.163.com/goods/{goods_id}?from=market"},
-        )
-        data = response.get("data")
-        if (response.get("code") != "OK" or not isinstance(data, dict)
-                or str(data.get("state")) != "2"):
+        if not self.is_batch_paid(batch_id, game):
             raise BuffRequestBlocked("BUFF 服务端尚未确认批次付款成功，未发送核销请求")
         context["paid"] = True
         # Keep the approved seller ids/prices. Do not spend a paid batch on
@@ -1623,11 +1410,6 @@ class BuffBuyer:
                                          method="POST", url=API_BUY)
         context["completed"].add(bill_id)
         return bill_id
-
-    def _confirm_single_order_by_seller_send(
-        self, order_id: str, game: str = "csgo"
-    ) -> Optional[bool]:
-        return self.ask_seller_to_send(str(order_id), game)
 
     def ask_seller_to_send(self, bill_order_id_or_ids, game: str = "csgo") -> bool:
         if isinstance(bill_order_id_or_ids, (list, tuple)):

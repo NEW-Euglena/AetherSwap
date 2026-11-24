@@ -4,7 +4,7 @@ import time
 from datetime import datetime
 from collections import deque
 from pathlib import Path
-from typing import Any, Deque, List, Optional
+from typing import Any, Callable, Deque, List, Optional
 from app.database import (
     db_append_purchase,
     db_append_sale,
@@ -20,6 +20,8 @@ from app.database import (
     db_update_sale,
 )
 _LOG_MAXLEN = 500
+PAYMENT_POLL_INTERVAL_SECONDS = 5.0
+PAYMENT_POLL_TIMEOUT_SECONDS = 300.0
 _LOG_DIR = Path("log")
 _LOG_WRITE_LOCK = threading.Lock()
 
@@ -165,36 +167,64 @@ class State:
                 out = [e for e in out if e.get("id", 0) > since_idx]
             return out
     def set_pending_payment(self, p: Optional[dict]) -> None:
-        with self._lock:
-            self._pending_payment = p
+        with self._confirm:
+            with self._lock:
+                self._pending_payment = p
+            if p is not None:
+                self._user_confirmed = None
     def get_pending_payment(self) -> Optional[dict]:
         with self._lock:
             return self._pending_payment
-    def wait_payment_confirm(self, timeout_seconds: Optional[float] = None) -> bool:
-        with self._confirm:
-            self._user_confirmed = None
-            deadline = (time.time() + timeout_seconds) if timeout_seconds is not None else None
-            while True:
+    def wait_payment_confirm(
+        self,
+        timeout_seconds: Optional[float] = None,
+        *,
+        stop_on_request: bool = True,
+        is_abort_requested: Optional[Callable[[], bool]] = None,
+        payment_checker: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        if payment_checker is not None:
+            timeout_seconds = min(
+                timeout_seconds if timeout_seconds is not None else PAYMENT_POLL_TIMEOUT_SECONDS,
+                PAYMENT_POLL_TIMEOUT_SECONDS,
+            )
+        now = time.monotonic()
+        deadline = now + timeout_seconds if timeout_seconds is not None else None
+        next_poll = now
+        paid = False
+        while True:
+            with self._confirm:
+                if is_abort_requested is not None and is_abort_requested():
+                    return False
                 if self._user_confirmed is not None:
                     return self._user_confirmed is True
-                if self._stop_requested:
+                if stop_on_request and self._stop_requested:
                     return False
-                if deadline is not None and time.time() >= deadline:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
                     return False
-                wait_time = 1.0
-                if deadline is not None:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        return False
-                    wait_time = min(1.0, remaining)
-                self._confirm.wait(timeout=wait_time)
+                if paid:
+                    return True
+                if payment_checker is None or now < next_poll:
+                    wait_time = 0.1 if is_abort_requested is not None else 1.0
+                    if deadline is not None:
+                        wait_time = min(wait_time, deadline - now)
+                    if payment_checker is not None:
+                        wait_time = min(wait_time, next_poll - now)
+                    self._confirm.wait(timeout=wait_time)
+                    continue
+            # 网络查询由结账线程执行，等待期间仍可接收手动确认或停止。
+            paid = payment_checker() is True
+            next_poll = time.monotonic() + PAYMENT_POLL_INTERVAL_SECONDS
     def confirm_payment(self, ok: bool) -> None:
         with self._confirm:
             self._user_confirmed = ok
             self._confirm.notify_all()
-    def request_stop(self) -> None:
+    def request_stop(self, *, mark_pipeline_stopping: bool = False) -> None:
         with self._lock:
             self._stop_requested = True
+            if mark_pipeline_stopping and self._status == "running":
+                self._step = "STOPPING_AFTER_CHECKOUT"
         with self._confirm:
             self._confirm.notify_all()
     def clear_stop(self) -> None:
@@ -263,8 +293,19 @@ def set_pending_payment(p: Optional[dict]) -> None:
     get_state().set_pending_payment(p)
 def get_pending_payment() -> Optional[dict]:
     return get_state().get_pending_payment()
-def wait_payment_confirm(timeout_seconds: Optional[float] = None) -> bool:
-    return get_state().wait_payment_confirm(timeout_seconds=timeout_seconds)
+def wait_payment_confirm(
+    timeout_seconds: Optional[float] = None,
+    *,
+    stop_on_request: bool = True,
+    is_abort_requested: Optional[Callable[[], bool]] = None,
+    payment_checker: Optional[Callable[[], bool]] = None,
+) -> bool:
+    return get_state().wait_payment_confirm(
+        timeout_seconds=timeout_seconds,
+        stop_on_request=stop_on_request,
+        is_abort_requested=is_abort_requested,
+        payment_checker=payment_checker,
+    )
 def confirm_payment(ok: bool) -> None:
     get_state().confirm_payment(ok)
 def request_stop() -> None:

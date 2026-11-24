@@ -23,6 +23,12 @@ class _State:
     def get_status(self):
         return dict(self.status)
 
+    def clear_stop(self):
+        pass
+
+    def is_stop_requested(self):
+        return False
+
     def set_status(self, status, step="", **_kwargs):
         self.status.update({"status": status, "step": step})
 

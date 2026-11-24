@@ -4,7 +4,7 @@ import pytest
 
 from app import pipeline_steps as steps
 from app import pipeline as pipeline_module
-from buff import BuffAuthExpired, BuffWriteResultUnknown
+from buff import BuffAuthExpired, BuffRequestBlocked, BuffWriteResultUnknown
 from buff.request_policy import BuffRateLimited
 
 
@@ -483,29 +483,28 @@ def test_successful_preview_is_reused_by_the_immediate_checkout_post():
     assert client.received_preview is preview
 
 
-def test_payment_probe_unknown_keeps_checkout_unresolved_and_halts(monkeypatch):
+def test_payment_read_block_keeps_checkout_unresolved_and_halts():
     class BuffClient:
         _pay_method = "alipay"
 
         def lock_and_get_pay_url(self, *_args, **_kwargs):
             return {
                 "success": True,
-                "order_id": "bill-probe-unknown",
-                "pay_url": "https://pay.invalid/probe-unknown",
+                "order_id": "bill-read-blocked",
+                "pay_url": "https://pay.invalid/read-blocked",
                 "pay_type": "alipay",
             }
 
-    def fail_payment_wait(*_args, **_kwargs):
-        raise BuffWriteResultUnknown(
-            "提醒卖家发货结果未知",
-            method="POST",
-            url="https://buff.invalid/ask",
-        )
+        def is_order_paid(self, *_args):
+            raise BuffRequestBlocked("付款查询被请求策略阻断")
 
-    monkeypatch.setattr(steps, "_do_wait_payment_and_append", fail_payment_wait)
     kwargs, _pending, purchases = _checkout_args(wait_result=True)
 
-    with pytest.raises(steps.PurchaseWriteResultUnknown):
+    def wait_for_read(*, payment_checker, **_kwargs):
+        return payment_checker()
+
+    kwargs["wait_payment_confirm"] = wait_for_read
+    with pytest.raises(BuffRequestBlocked):
         steps.lock_and_confirm_payment(
             BuffClient(),
             _item([{"id": "sell-1", "price": "10.0"}]),
@@ -517,8 +516,8 @@ def test_payment_probe_unknown_keeps_checkout_unresolved_and_halts(monkeypatch):
 
     guard = get_unresolved_checkout()
     assert guard is not None
-    assert guard["stage"] == "payment_probe_unknown"
-    assert guard["order_id"] == "bill-probe-unknown"
+    assert guard["stage"] == "payment_pending"
+    assert guard["order_id"] == "bill-read-blocked"
     assert purchases == []
 
 
@@ -1398,6 +1397,7 @@ def test_single_purchase_automatically_prompts_shipping_after_recording(monkeypa
         _pay_method = "alipay"
 
         def __init__(self):
+            self.payment_reads = []
             self.shipping_calls = []
 
         def lock_and_get_pay_url(self, *_args):
@@ -1408,6 +1408,12 @@ def test_single_purchase_automatically_prompts_shipping_after_recording(monkeypa
                 "pay_type": "alipay",
             }
 
+        def is_order_paid(self, order_id, game):
+            assert purchases == []
+            assert self.shipping_calls == []
+            self.payment_reads.append((order_id, game))
+            return True
+
         def ask_seller_to_send(self, order_id, game):
             assert len(purchases) == 1
             self.shipping_calls.append((order_id, game))
@@ -1415,6 +1421,7 @@ def test_single_purchase_automatically_prompts_shipping_after_recording(monkeypa
 
     client = BuffClient()
     kwargs, _pending, purchases = _checkout_args(wait_result=True)
+    kwargs["wait_payment_confirm"] = lambda payment_checker, **_kwargs: payment_checker()
     config = _config()
     if legacy_setting is not None:
         config["buff"]["auto_ask_seller_to_send"] = legacy_setting
@@ -1432,8 +1439,117 @@ def test_single_purchase_automatically_prompts_shipping_after_recording(monkeypa
     )
 
     assert paid == 10.0
+    assert client.payment_reads == [("bill-auto-prompt", "csgo")]
     assert client.shipping_calls == [("bill-auto-prompt", "csgo")]
     assert len(purchases) == 1
+
+
+def test_stop_requested_after_order_creation_still_records_and_prompts(monkeypatch):
+    stopped = [False]
+
+    class BuffClient:
+        _pay_method = "alipay"
+
+        def __init__(self):
+            self.shipping_calls = 0
+
+        def lock_and_get_pay_url(self, *_args):
+            stopped[0] = True
+            return {
+                "success": True,
+                "order_id": "bill-stop-race",
+                "pay_url": "https://pay.invalid/stop-race",
+                "pay_type": "alipay",
+            }
+
+        def ask_seller_to_send(self, *_args):
+            self.shipping_calls += 1
+            return True
+
+    client = BuffClient()
+    kwargs, _pending, purchases = _checkout_args(wait_result=True)
+    kwargs["is_stop_requested"] = lambda: stopped[0]
+    monkeypatch.setattr(
+        steps,
+        "_fetch_smart_market_price",
+        lambda *_args, **_kwargs: None,
+    )
+
+    paid = steps.lock_and_confirm_payment(
+        client,
+        _item([{"id": "sell-1", "price": "10.0"}]),
+        _config(),
+        **kwargs,
+    )
+
+    assert paid == 10.0
+    assert len(purchases) == 1
+    assert client.shipping_calls == 1
+
+
+def test_stop_requested_before_checkout_post_does_not_create_order():
+    class BuffClient:
+        _pay_method = "alipay"
+
+        def __init__(self):
+            self.lock_calls = 0
+
+        def lock_and_get_pay_url(self, *_args):
+            self.lock_calls += 1
+            raise AssertionError("停止后不应创建新订单")
+
+    client = BuffClient()
+    kwargs, _pending, purchases = _checkout_args(wait_result=True)
+    kwargs["is_stop_requested"] = lambda: True
+
+    paid = steps.lock_and_confirm_payment(
+        client,
+        _item([{"id": "sell-1", "price": "10.0"}]),
+        _config(),
+        **kwargs,
+    )
+
+    assert paid is None
+    assert client.lock_calls == 0
+    assert purchases == []
+
+
+def test_pipeline_counts_current_purchase_before_stopping(monkeypatch):
+    item = _item([{"id": "sell-1", "price": "10.0"}])
+    state = _FakeState()
+    ctx = _FakeContext(state)
+    stopped = [False]
+    state.is_stop_requested = lambda: stopped[0]
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "pick_stable_item",
+        lambda *_args, **_kwargs: (item, set()),
+    )
+
+    def checkout(*_args, **_kwargs):
+        stopped[0] = True
+        return 10.0
+
+    monkeypatch.setattr(pipeline_module, "lock_and_confirm_payment", checkout)
+
+    acc, bought, was_stopped = pipeline_module._process_deals_for_target(
+        ctx,
+        [item],
+        _config(),
+        20.0,
+        0.0,
+        0,
+        object(),
+        object(),
+        object(),
+        set(),
+        set(),
+        set(),
+    )
+
+    assert (acc, bought, was_stopped) == (10.0, 1, True)
+    assert state.status == ("stopped", "已停止")
 
 
 def test_shipping_prompt_unknown_halts_after_recording(monkeypatch):

@@ -22,6 +22,7 @@ from app.services.workers import (
 )
 from app.services.task_queue import get_task_queue
 from app.state import log, request_stop
+from app.pipeline import mark_shutdown_pending
 from app.runtime_env import get_runtime_profile
 _bg_started = False
 _bg_lock = threading.Lock()
@@ -61,17 +62,30 @@ def api_task_detail(task_id: str):
     if info is None:
         return {"ok": False, "error": "任务不存在"}
     return {"ok": True, "task": info}
-@app.post("/api/system/shutdown")
-def shutdown_system(background_tasks: BackgroundTasks):
-    def _do_shutdown():
-        time.sleep(1)  
-        log("system: 收到前端关机请求，正在通知所有 worker 停止...", "info", category="system")
-        request_stop()  
-        time.sleep(1)  
+
+
+_shutdown_lock = threading.Lock()
+
+
+def shutdown_process() -> None:
+    with _shutdown_lock:
+        time.sleep(1)
+        log("system: 收到关机请求，正在通知所有 worker 停止...", "info", category="system")
+        mark_shutdown_pending()
+        request_stop()
+        time.sleep(1)
         log("system: 正在退出进程...", "info", category="system")
         import os, signal
-        os.kill(os.getpid(), signal.SIGINT)
-    background_tasks.add_task(_do_shutdown)
+        if sys.platform == "win32":
+            # Windows 的 os.kill 会把这里的 SIGINT 用作进程退出码。
+            os._exit(0)
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
+
+
+@app.post("/api/system/shutdown")
+def shutdown_system(background_tasks: BackgroundTasks):
+    background_tasks.add_task(shutdown_process)
     return {"ok": True, "message": "正在彻底退出系统..."}
 from app.routes import register_routes
 register_routes(app)

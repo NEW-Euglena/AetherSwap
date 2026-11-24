@@ -189,17 +189,11 @@ class BuffClient:
     def get_sell_orders(self, goods_id: int, game: str = "csgo") -> Optional[list]:
         return self._run(lambda buyer: buyer.get_sell_orders(goods_id, game))
 
-    def check_payment_status(self, order_id: Optional[str], goods_id: int, start_time: float, is_batch: bool, game: str = "csgo") -> Optional[bool]:
-        return self._run(
-            lambda buyer: buyer.check_payment_status(
-                order_id, goods_id, start_time, is_batch, game
-            )
-        )
+    def is_order_paid(self, order_id: str, game: str = "csgo") -> bool:
+        return self._run(lambda buyer: buyer.is_order_paid(order_id, game))
 
-    def get_last_payment_status_debug(self) -> str:
-        return self._run(
-            lambda buyer: getattr(buyer, "last_payment_status_debug", "") or ""
-        )
+    def is_batch_paid(self, batch_id: str, game: str = "csgo") -> bool:
+        return self._run(lambda buyer: buyer.is_batch_paid(batch_id, game))
 
     def verify_session(self, game: str = "csgo") -> bool:
         def operation(buyer: BuffBuyer) -> bool:

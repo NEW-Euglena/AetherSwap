@@ -1,8 +1,8 @@
 """Pipeline start/stop routes."""
 from fastapi import APIRouter
 from pydantic import BaseModel
-from app.pipeline import get_pipeline_start_blocker, start_pipeline
-from app.state import request_stop, set_status, log
+from app.pipeline import get_pipeline_start_blocker, request_pipeline_stop, start_pipeline
+from app.state import log
 router = APIRouter()
 class ConfigBody(BaseModel):
     config: dict
@@ -60,7 +60,6 @@ def api_buff_checkout_guard():
     }
 @router.post("/api/pipeline/stop")
 def api_pipeline_stop():
-    request_stop()
-    log("接收到停止运行指令，正在终止任务...", level="warn", category="system")
-    set_status("stopped", "正在停止并清理...")
+    if request_pipeline_stop():
+        log("接收到停止运行指令；不再创建新订单，已创建订单将完成付款对账", level="warn", category="system")
     return {"ok": True}

@@ -1,5 +1,7 @@
 import threading
 
+from app.state import State
+
 
 def test_start_pipeline_rejects_duplicate_running_pipeline(monkeypatch):
     from app import pipeline
@@ -58,3 +60,46 @@ def test_start_pipeline_allows_restart_after_thread_exits(monkeypatch):
     assert calls == [{"run": 1}, {"run": 2}]
     with pipeline._pipeline_start_lock:
         pipeline._pipeline_thread = None
+
+
+def test_stop_preserves_terminal_status_even_while_worker_is_alive(monkeypatch):
+    from types import SimpleNamespace
+    from app import pipeline
+
+    state = State()
+    state.set_status("stopped", "已停止")
+    monkeypatch.setattr(pipeline, "get_state", lambda: state)
+    monkeypatch.setattr(pipeline, "_pipeline_thread", SimpleNamespace(is_alive=lambda: True))
+
+    assert pipeline.request_pipeline_stop() is True
+    assert state.get_status()["status"] == "stopped"
+    assert state.get_status()["step"] == "已停止"
+
+
+def test_stop_signal_before_worker_runs_survives_startup(monkeypatch):
+    from app import pipeline
+
+    state = State()
+    entered = threading.Event()
+    proceed = threading.Event()
+    observed = []
+
+    def run(_config):
+        entered.set()
+        assert proceed.wait(3)
+        observed.append(state.is_stop_requested())
+
+    monkeypatch.setattr(pipeline, "get_state", lambda: state)
+    monkeypatch.setattr(pipeline, "_run_pipeline", run)
+    monkeypatch.setattr(pipeline, "_pipeline_thread", None)
+    assert pipeline.start_pipeline({}) is True
+    worker = pipeline._pipeline_thread
+    try:
+        assert entered.wait(3)
+        assert pipeline.request_pipeline_stop() is True
+        assert state.get_status()["step"] == "STOPPING_AFTER_CHECKOUT"
+    finally:
+        proceed.set()
+        worker.join(3)
+    assert observed == [True]
+    assert state.get_status()["status"] == "stopped"
