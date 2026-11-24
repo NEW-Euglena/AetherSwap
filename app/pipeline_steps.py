@@ -788,7 +788,10 @@ def _read_candidate_market(read, should_pause, progress, log_fn):
                 ) from None
             remaining = selection_market_cooldown.remaining()
             if remaining > 0 and log_fn:
-                log_fn(f"[稳定性] Steam 市场限流，约 {ceil(remaining)} 秒后继续当前候选", "warn")
+                reason = "Steam 市场 HTTP 429" if exc.observed else "Steam 市场冷却尚未结束"
+                if exc.request_path:
+                    reason += f"（GET {exc.request_path}）"
+                log_fn(f"[稳定性] {reason}，约 {ceil(remaining)} 秒后继续当前候选", "warn")
             while remaining > 0 and not should_pause():
                 set_status("running", step="STEAM_COOLDOWN", **{
                     **progress, "progress_item": f"{progress['progress_item']} · {ceil(remaining)} 秒",

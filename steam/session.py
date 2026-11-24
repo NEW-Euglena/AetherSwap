@@ -1,5 +1,6 @@
 from threading import Lock
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
 import urllib3
@@ -40,7 +41,9 @@ class SelectionMarketSession(curl_requests.Session):
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After")
                 remaining = selection_market_cooldown.defer(retry_after)
-                raise SelectionMarketLimited(remaining, observed=True, retry_after=retry_after)
+                raise SelectionMarketLimited(
+                    remaining, observed=True, retry_after=retry_after, request_path=urlsplit(url).path,
+                )
             return response
 
     @staticmethod

@@ -744,32 +744,23 @@ def get_sell_orders_cny(
             entry = _sell_orders_cache.get(key)
         if entry and time.time() < entry[1]:
             return (entry[0], None) if return_error else entry[0]
-    ssr_result, ssr_error = _fetch_ssr_sell_orders_cny(
-        session,
-        market_hash_name,
-        app_id,
-        usd_to_cny_rate=usd_to_cny_rate,
+    selection = isinstance(session, SelectionMarketSession)
+    sources = (
+        ("Steam 新版市场页面", _fetch_ssr_sell_orders_cny),
+        ("新版 orderbook 接口", _fetch_action_orderbook_cny),
     )
-    if ssr_result:
-        if isinstance(session, SelectionMarketSession):
-            session.record_success()
-        if use_cache:
-            with _sell_orders_cache_lock:
-                _sell_orders_cache[key] = (ssr_result, time.time() + _SELL_ORDERS_TTL)
-        return (ssr_result, None) if return_error else ssr_result
-    action_result, action_error = _fetch_action_orderbook_cny(
-        session,
-        market_hash_name,
-        app_id,
-        usd_to_cny_rate=usd_to_cny_rate,
-    )
-    if action_result:
-        if isinstance(session, SelectionMarketSession):
-            session.record_success()
-        if use_cache:
-            with _sell_orders_cache_lock:
-                _sell_orders_cache[key] = (action_result, time.time() + _SELL_ORDERS_TTL)
-        return (action_result, None) if return_error else action_result
+    reason_parts: List[str] = []
+    for label, fetch in reversed(sources) if selection else sources:
+        result, error = fetch(session, market_hash_name, app_id, usd_to_cny_rate=usd_to_cny_rate)
+        if result:
+            if selection:
+                session.record_success()
+            if use_cache:
+                with _sell_orders_cache_lock:
+                    _sell_orders_cache[key] = (result, time.time() + _SELL_ORDERS_TTL)
+            return (result, None) if return_error else result
+        if error:
+            reason_parts.append(f"{label}也失败: {error}" if reason_parts else error)
     item_nameid = None
     nameid_error = None
     if use_cache:
@@ -785,12 +776,6 @@ def get_sell_orders_cny(
         )
     if not item_nameid:
         if return_error:
-            reason_parts: List[str] = []
-            if ssr_error:
-                reason_parts.append(ssr_error)
-            if action_error:
-                prefix = "新版 orderbook 接口也失败: " if reason_parts else ""
-                reason_parts.append(f"{prefix}{action_error}")
             if nameid_error:
                 prefix = "旧版 item_nameid 解析也失败: " if reason_parts else ""
                 reason_parts.append(f"{prefix}{nameid_error}")

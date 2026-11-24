@@ -64,9 +64,11 @@ selection_market_cooldown = MarketCooldown(exponential=True)
 class SelectionMarketLimited(Exception):
     """选品读取收到 Steam 429，或因已生效的冷却而未发送。"""
 
-    def __init__(self, remaining: float, *, observed: bool = False, retry_after: Optional[str] = None):
+    def __init__(self, remaining: float, *, observed: bool = False, retry_after: Optional[str] = None,
+                 request_path: str = ""):
         self.observed = observed
         self.retry_after = retry_after
+        self.request_path = request_path
         super().__init__(f"Steam 市场限流，剩余约 {math.ceil(remaining)} 秒")
 
 

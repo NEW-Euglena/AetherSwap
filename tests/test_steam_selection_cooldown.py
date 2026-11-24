@@ -67,7 +67,8 @@ def test_history_and_orderbook_share_cooldown_and_allow_history_cache(monkeypatc
     assert caught.value.retry_after == "75"
     assert limiter.remaining() == 75
     assert len(calls) == 2
-    assert "/market/listings/" in calls[1][0]
+    assert calls[1][0].endswith("/market/orderbook")
+    assert caught.value.request_path == "/market/orderbook"
     assert calls[1][1]["proxies"]["https"] == "http://env-proxy.test:80"
     assert steam.fetch_history("Test Item", return_currency=True) == expected
     with pytest.raises(SelectionMarketLimited) as blocked:
@@ -77,6 +78,26 @@ def test_history_and_orderbook_share_cooldown_and_allow_history_cache(monkeypatc
     clock[0] += 75
     assert steam.fetch_history("Another Item", return_currency=True) == expected
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("orderbook_has_data", [True, False])
+def test_selection_reads_orderbook_before_trying_listing(monkeypatch, orderbook_has_data):
+    result = {"lowest_price": 2.47, "sell_orders": [(2.47, 5)]}
+    calls = []
+
+    def action(*args, **kwargs):
+        calls.append("orderbook")
+        return (result, None) if orderbook_has_data else (None, "订单簿为空")
+
+    def listing(*args, **kwargs):
+        calls.append("listing")
+        return result, None
+
+    monkeypatch.setattr(market_orders, "_fetch_action_orderbook_cny", action)
+    monkeypatch.setattr(market_orders, "_fetch_ssr_sell_orders_cny", listing)
+    with session.SelectionMarketSession() as market:
+        assert market_orders.get_sell_orders_cny(market, "Test Item", use_cache=False) == result
+    assert calls == (["orderbook"] if orderbook_has_data else ["orderbook", "listing"])
 
 
 def test_history_success_cache_is_shared_but_failure_is_scoped_to_transport(monkeypatch):

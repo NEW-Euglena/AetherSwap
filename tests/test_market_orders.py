@@ -361,7 +361,6 @@ def test_get_sell_orders_cny_兼容新版_orderbook_响应格式(monkeypatch, pa
         ):
             if url.endswith("/market/orderbook"):
                 return DummyResponse(payload)
-            return DummyResponse()
 
     monkeypatch.setattr(
         market_orders,
@@ -378,6 +377,33 @@ def test_get_sell_orders_cny_兼容新版_orderbook_响应格式(monkeypatch, pa
 
     assert error is None
     assert result == {"lowest_price": 3.4, "sell_orders": [(3.4, 2), (3.51, 4)]}
+
+
+def test_新版_orderbook_action_嵌套失败响应保留错误消息(monkeypatch):
+    from steam import market_orders
+
+    class DummyResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": {"success": False, "message": "请求过于频繁"}}
+
+    class DummySession:
+        def get(self, *args, **kwargs):
+            return DummyResponse()
+
+    monkeypatch.setattr(
+        market_orders,
+        "get_proxy_manager",
+        lambda: type("PM", (), {"get_proxies_for_request": lambda self, failed=False: None})(),
+    )
+
+    result, error = market_orders._fetch_action_orderbook_cny(
+        DummySession(), "M4A1-S | VariCamo (Field-Tested)", 730
+    )
+
+    assert result is None
+    assert error == "Steam 新版 orderbook 接口返回失败: 请求过于频繁"
 
 
 def test_get_sell_orders_cny_ssr预取错变体时回退新版_orderbook_action(monkeypatch):
