@@ -279,6 +279,32 @@ def db_get_purchases() -> list:
     with get_session() as session:
         rows = session.exec(select(Purchase).order_by(Purchase.id)).all()
         return [_purchase_to_dict(r) for r in rows]
+
+def db_import_inventory_purchases(records: list) -> dict:
+    """在同一事务中检查重复记录并写入库存。"""
+    from sqlalchemy import text
+    added, skipped = [], []
+    with get_session() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        purchases = session.exec(select(Purchase.assetid, Purchase.buff_order_id)).all()
+        existing = {str(asset).strip() for asset, _ in purchases if asset}
+        existing_orders = {str(order).strip() for _, order in purchases if order}
+        for record in records:
+            assetid = str(record["assetid"]).strip()
+            order_id = str(record.get("buff_order_id") or "").strip()
+            if assetid in existing or (order_id and order_id in existing_orders):
+                skipped.append(assetid)
+                continue
+            price = float(record.get("price") or 0)
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError(f"请为 assetid {assetid} 填写大于 0 的有效购入价")
+            session.add(_purchase_from_dict({**record, "assetid": assetid}))
+            existing.add(assetid)
+            if order_id:
+                existing_orders.add(order_id)
+            added.append(assetid)
+        session.commit()
+    return {"added": added, "skipped": skipped}
 def db_append_sale(s: dict) -> None:
     with get_session() as session:
         session.add(_sale_from_dict(s))
