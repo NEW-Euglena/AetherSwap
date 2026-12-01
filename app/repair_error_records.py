@@ -10,6 +10,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import requests
 from bs4 import BeautifulSoup
+from app.steam_listings import (
+    _currency_code_from_price_text,
+    _history_account_currency,
+    _parse_history_price_amount,
+)
 from steam.session import STEAM_BROWSER_USER_AGENT
 try:
     import urllib3
@@ -45,24 +50,7 @@ def _load_rate_map() -> dict:
     except Exception:
         pass
     return {}
-def _currency_code_from_price_text(text: str) -> str:
-    s = text or ""
-    if "¥" in s or "￥" in s or "CNY" in s or "RMB" in s:
-        return "CNY"
-    if "HK" in s and "$" in s:
-        return "HKD"
-    if "₹" in s:
-        return "INR"
-    if "₽" in s:
-        return "RUB"
-    if "€" in s:
-        return "EUR"
-    if "USD" in s or "US$" in s:
-        return "USD"
-    if "$" in s:
-        return "USD"
-    return "CNY"
-def _parse_sold_history_page(data: dict, rate_map: dict) -> tuple:
+def _parse_sold_history_page(data: dict, rate_map: dict, account_currency: str = None) -> tuple:
     row_to_assetid = {}
     for m in HOVER_PATTERN.finditer(data.get("hovers") or ""):
         row_to_assetid[m.group(1)] = str(m.group(4))
@@ -110,23 +98,22 @@ def _parse_sold_history_page(data: dict, rate_map: dict) -> tuple:
         price_el = row.find("span", class_="market_listing_price")
         if not price_el:
             continue
-        raw_text = price_el.get_text() or ""
-        cur_code = _currency_code_from_price_text(raw_text)
-        text = raw_text.replace(",", ".")
-        m = re.search(r"[\d.]+", text)
-        if m:
-            try:
-                raw = float(m.group(0))
-                cny_raw = raw
-                if cur_code != "CNY":
-                    rate = rate_map.get(cur_code)
-                    if rate:
-                        cny_raw = raw * rate
-                sale_price = round(cny_raw * 1.15, 2)
-                sold[assetid] = sale_price
-                sold_names[assetid] = name
-            except (ValueError, TypeError):
-                pass
+        raw_text = price_el.get_text(" ", strip=True) or ""
+        cur_code = _currency_code_from_price_text(raw_text, account_currency)
+        if not cur_code:
+            continue
+        raw = _parse_history_price_amount(raw_text)
+        if raw is None:
+            continue
+        cny_raw = raw
+        if cur_code != "CNY":
+            rate = rate_map.get(cur_code)
+            if not rate or rate <= 0:
+                continue
+            cny_raw = raw * rate
+        sale_price = round(cny_raw * 1.15, 2)
+        sold[assetid] = sale_price
+        sold_names[assetid] = name
     return sold, sold_names, row_count
 def _history_total_count(data: dict):
     for key in ("total_count", "totalCount", "total"):
@@ -145,7 +132,11 @@ def _fetch_sold_with_names(cookies: dict) -> tuple:
     }
     sold = {}
     sold_names = {}
-    rate_map = _load_rate_map()
+    rate_map = {
+        str(key).strip().upper(): value
+        for key, value in _load_rate_map().items()
+    }
+    account_currency = _history_account_currency(cookies)
     start = 0
     total_count = None
     for _ in range(HISTORY_MAX_PAGES):
@@ -158,7 +149,7 @@ def _fetch_sold_with_names(cookies: dict) -> tuple:
             raise RuntimeError(data.get("message", "请求失败"))
         if total_count is None:
             total_count = _history_total_count(data)
-        page_sold, page_names, row_count = _parse_sold_history_page(data, rate_map)
+        page_sold, page_names, row_count = _parse_sold_history_page(data, rate_map, account_currency)
         sold.update(page_sold)
         sold_names.update(page_names)
         if row_count <= 0:
@@ -281,6 +272,9 @@ def _rebuild_records(purchases: list, name_to_candidates: dict, sold_at: float) 
         if not original_assetid:
             continue
         c = by_assetid.get(original_assetid)
+        if p.get("listing_status") == "sold_pending_price" and (not c or c["source"] != "sold"):
+            used_assetids.add(original_assetid)
+            continue
         if not c or c["assetid"] in used_assetids:
             continue
         _apply_candidate(p, c, sold_at)
@@ -288,7 +282,8 @@ def _rebuild_records(purchases: list, name_to_candidates: dict, sold_at: float) 
         matched_indexes.add(i)
         matched += 1
     for i, p in enumerate(purchases):
-        if i in matched_indexes or _has_sale_price(p) or p.get("pending_receipt"):
+        if (i in matched_indexes or _has_sale_price(p) or p.get("pending_receipt")
+                or p.get("listing_status") == "sold_pending_price"):
             continue
         name = _norm_name(p.get("name") or "")
         if not name:
@@ -311,7 +306,7 @@ def _rebuild_records(purchases: list, name_to_candidates: dict, sold_at: float) 
             p["pending_receipt"] = False
             preserved_sold += 1
             continue
-        if p.get("pending_receipt"):
+        if p.get("pending_receipt") or p.get("listing_status") == "sold_pending_price":
             unresolved += 1
             continue
         before_assetid = str(p.get("assetid") or "").strip()

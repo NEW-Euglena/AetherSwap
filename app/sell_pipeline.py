@@ -422,7 +422,7 @@ def _find_buy_record(purchases_snapshot: list, aid: str, market_hash_name: str) 
                     continue
             except (TypeError, ValueError):
                 continue
-        if p.get("sold_at") not in (None, "", 0, 0.0):
+        if p.get("listing_status") == "sold_pending_price" or p.get("sold_at") not in (None, "", 0, 0.0):
             continue
         if p.get("pending_receipt") or p.get("listing"):
             continue

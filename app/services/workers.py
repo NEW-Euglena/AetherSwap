@@ -349,45 +349,55 @@ def _reconcile_missing_active_listings(
     update_by_idx,
     get_current_purchases,
     log_fn,
-) -> int:
-    """只在历史记录明确命中时确认售出；不因单次在售缺失写 ERROR。"""
+    sold_assetids: set[str] | None = None,
+) -> tuple[int, int]:
+    """用 Steam 成交确认已售，价格缺失时保留待补价格状态。"""
     seen_aids = set()
-    sold_updates = 0
+    sold_updates = pending_updates = 0
+    confirmed = set(sold_assetids or ()) | set(sold_map) if history_ok else set()
     unresolved = 0
     for _i, p in not_in_active:
         aid = str(p.get("assetid") or "")
         if not aid or aid in seen_aids:
             continue
         seen_aids.add(aid)
-        db_id = p.get("_db_id")
-        sale_price_rounded = round(sold_map[aid], 2) if (history_ok and aid in sold_map) else None
-        if sale_price_rounded is not None:
-            sold_at = time.time()
+        if aid not in confirmed:
+            if p.get("listing"):
+                unresolved += 1
+            continue
+        has_price = aid in sold_map
+        if has_price:
             data = {
-                "sale_price": sale_price_rounded,
-                "sold_at": sold_at,
+                "sale_price": round(sold_map[aid], 2),
+                "sold_at": p.get("sold_at") or time.time(),
                 "listing": False,
                 "listing_status": None,
             }
-            if db_id:
-                if update_by_id(db_id, data):
-                    sold_updates += 1
-            else:
-                current = get_current_purchases()
-                matched = [j for j, q in enumerate(current) if str(q.get("assetid") or "") == aid]
-                for idx in matched:
-                    update_by_idx(idx, data)
-                if matched:
-                    sold_updates += 1
+        elif p.get("listing_status") != "sold_pending_price":
+            data = {"listing": False, "listing_status": "sold_pending_price"}
+        else:
             continue
-        unresolved += 1
+        db_id = p.get("_db_id")
+        if db_id:
+            updated = update_by_id(db_id, data)
+        else:
+            current = get_current_purchases()
+            matched = [j for j, q in enumerate(current) if str(q.get("assetid") or "") == aid]
+            for idx in matched:
+                update_by_idx(idx, data)
+            updated = bool(matched)
+        if updated:
+            if has_price:
+                sold_updates += 1
+            else:
+                pending_updates += 1
     if unresolved:
         log_fn(
             f"[listing_check] {unresolved} 条本地在售未在 Steam 活跃列表命中，且历史未确认售出；保留出售中状态，避免误标 ERROR",
             "warn",
             category="steam",
         )
-    return sold_updates
+    return sold_updates, pending_updates
 
 def listing_check_worker() -> None:
     from app.steam_listings import fetch_my_listings, fetch_my_history_sold
@@ -399,7 +409,10 @@ def listing_check_worker() -> None:
             if not is_steam_background_allowed():
                 continue
             purchases = get_purchases()
-            listing_idx = [(i, p) for i, p in enumerate(purchases) if p.get("listing") and p.get("assetid")]
+            listing_idx = [
+                (i, p) for i, p in enumerate(purchases) if p.get("assetid")
+                and (p.get("listing") or p.get("listing_status") == "sold_pending_price")
+            ]
             if not listing_idx:
                 continue
             cred = get_steam_credentials()
@@ -417,25 +430,32 @@ def listing_check_worker() -> None:
                 log(f"[listing_check] 本地 {len(listing_idx)} 条在售, Steam 活跃 {len(active_ids)}, 可能已售 {len(not_in_active)} 条", "debug", category="steam")
             if not not_in_active:
                 continue
-            ok2, sold_map, _ = fetch_my_history_sold(cookies, debug_fn=debug_fn)
-            sold_updates = _reconcile_missing_active_listings(
-                not_in_active,
-                sold_map,
-                ok2,
-                update_purchase_by_id,
-                update_purchase,
-                get_purchases,
-                log,
+            sold_assetids: set[str] = set()
+            history_ok, sold_map, _ = fetch_my_history_sold(
+                cookies, debug_fn=debug_fn, sold_assetids_out=sold_assetids,
             )
-            if sold_updates > 0:
-                log(f"[listing_check] 确认售出 {sold_updates} 件，刷新库存并触发自动补挂", "info", category="steam")
+            sold_updates, pending_updates = _reconcile_missing_active_listings(
+                not_in_active, sold_map, history_ok, update_purchase_by_id,
+                update_purchase, get_purchases, log, sold_assetids,
+            )
+            if sold_updates or pending_updates:
+                log(
+                    f"[listing_check] 已确认售出 {sold_updates + pending_updates} 件，"
+                    f"其中回读价格 {sold_updates} 件，开始刷新库存",
+                    "info", category="steam",
+                )
                 ok_inv, inv_items, inv_err = scan_cs2_inventory()
                 if ok_inv:
                     set_inventory(inv_items)
-                    from app.sell_pipeline import run_sell_phase_on_inventory_update
-                    run_sell_phase_on_inventory_update(inv_items)
+                    if sold_updates > 0:
+                        from app.sell_pipeline import run_sell_phase_on_inventory_update
+                        run_sell_phase_on_inventory_update(inv_items)
                 else:
-                    log(f"[listing_check] 售出后刷新库存失败，暂不补挂: {inv_err}", "warn", category="steam")
+                    log(
+                        f"[listing_check] 售出后刷新库存失败: {inv_err}",
+                        "warn",
+                        category="steam",
+                    )
         except Exception as e:
             log(f"listing_check_worker 异常 {type(e).__name__}: {e}", "error", category="steam")
             _worker_alert("listing_check_worker", e)

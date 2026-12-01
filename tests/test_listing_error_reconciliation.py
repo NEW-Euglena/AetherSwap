@@ -17,7 +17,7 @@ def test_missing_active_listing_without_sold_history_keeps_listing_state():
         log_fn=lambda msg, level="info", **kw: logs.append((level, msg)),
     )
 
-    assert sold_updates == 0
+    assert sold_updates == (0, 0)
     assert updates_by_id == []
     assert any("保留出售中状态" in msg for _, msg in logs)
 
@@ -37,7 +37,7 @@ def test_missing_active_listing_with_sold_history_marks_sold():
         log_fn=MagicMock(),
     )
 
-    assert sold_updates == 1
+    assert sold_updates == (1, 0)
     assert updates_by_id[0][0] == 10
     assert updates_by_id[0][1]["sale_price"] == 7.04
     assert updates_by_id[0][1]["listing"] is False
