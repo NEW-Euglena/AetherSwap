@@ -172,12 +172,12 @@ def _extract_line1(html: str) -> Optional[list]:
             if depth == 0:
                 return json.loads(html[start : j + 1])
     return None
-def detect_currency(html: str) -> Optional[str]:
+def detect_currency(html: str, *, allow_ambiguous: bool = True) -> Optional[str]:
     s = html or ""
     upper = s.upper()
     if "CNY" in upper or "RMB" in upper or "\u4eba\u6c11\u5e01" in s:
         return CURRENCY_CNY
-    if "CN\u00a5" in upper or "CN\uffe5" in upper or "\uffe5" in s:
+    if "CN\u00a5" in upper or "CN\uffe5" in upper or (allow_ambiguous and "\uffe5" in s):
         return CURRENCY_CNY
     if "HK$" in upper or "HKD" in upper:
         return "HKD"
@@ -199,7 +199,7 @@ def detect_currency(html: str) -> Optional[str]:
         return "JPY"
     if "USD" in upper or "US$" in upper or " USD" in upper or '"USD"' in upper:
         return CURRENCY_USD
-    if "$" in s:  
+    if allow_ambiguous and "$" in s:
         return CURRENCY_USD
     return None
 def build_listing_url(market_hash_name: str, app_id: int = 730) -> str:
@@ -304,6 +304,7 @@ def fetch_history(
     return_currency: bool = False,
     raise_on_error: bool = False,
     selection_reads: bool = False,
+    verified_currency_only: bool = False,
 ) -> Union[Optional[list], Optional[dict]]:
     encoded = quote(market_hash_name, safe="")
     url = f"https://steamcommunity.com/market/pricehistory/?appid={app_id}&market_hash_name={encoded}"
@@ -341,9 +342,9 @@ def fetch_history(
         if selection_reads:
             session.record_success()
         if return_currency:
-            currency_clue = data.get("price_prefix", "") + data.get("price_suffix", "")
-            currency = detect_currency(currency_clue)
-            if not currency:
+            currency_clue = (data.get("price_prefix") or "") + (data.get("price_suffix") or "")
+            currency = detect_currency(currency_clue, allow_ambiguous=not verified_currency_only)
+            if not currency and not verified_currency_only:
                 currency = detect_currency(resp.text)
             return {"history": history, "currency": currency}
         return history

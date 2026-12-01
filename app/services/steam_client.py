@@ -76,6 +76,8 @@ class SteamClient:
         market_hash_name: str,
         app_id: int = 730,
         return_currency: bool = False,
+        *,
+        verified_currency_only: bool = False,
     ) -> Union[Optional[List], Optional[Dict]]:
         cred = get_steam_credentials()
         if steam_login_cookie_expired(cred.get("cookies")):
@@ -86,7 +88,7 @@ class SteamClient:
         cookies = (cred.get("cookies") or "").strip() or None
         identity = f"{cred.get('steam_id') or ''}\0{cookies or ''}"
         account_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-        key = (account_key, market_hash_name, app_id, return_currency)
+        key = (account_key, market_hash_name, app_id, return_currency, verified_currency_only)
         # 同一账号的成功数据可供选品和复核复用，失败缓存按传输方式隔离。
         failure_key = (*key, self._selection_reads)
         # Serialize cache misses so concurrent buy/sell tasks cannot duplicate a
@@ -104,7 +106,7 @@ class SteamClient:
                 from app.state import log
                 log(f"[SteamClient] 历史接口冷却中，约 {remaining:.0f}s 后可重试，本次未发送请求", "debug", category="steam")
                 return None
-            result = self._fetch_history_impl(market_hash_name, app_id, return_currency, cookies)
+            result = self._fetch_history_impl(market_hash_name, app_id, return_currency, cookies, verified_currency_only)
             if not self._selection_reads and result is None and _history_cooldown.remaining() > 0:
                 return None
             if len(_history_cache) >= max(1, self._cache_max):
@@ -118,6 +120,7 @@ class SteamClient:
         app_id: int,
         return_currency: bool,
         cookies: Optional[str],
+        verified_currency_only: bool = False,
     ) -> Union[Optional[List], Optional[Dict]]:
         cfg = load_app_config_validated()
         from utils.proxy_manager import get_proxy_manager
@@ -138,6 +141,7 @@ class SteamClient:
                     proxies=proxies,
                     raise_on_error=True,
                     selection_reads=self._selection_reads,
+                    verified_currency_only=verified_currency_only,
                 )
             except SteamHistoryError as exc:
                 from app.state import log

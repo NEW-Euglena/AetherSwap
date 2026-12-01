@@ -22,6 +22,8 @@ class InventoryPurchaseItem(BaseModel):
     price: Optional[float] = None
     buff_order_id: str = Field(default="", max_length=128)
     buff_match_signature: str = Field(default="", max_length=64)
+    market_price: Optional[float] = Field(default=None, ge=0.01, allow_inf_nan=False)
+    purchased_at: Optional[float] = Field(default=None, ge=946684800, allow_inf_nan=False)
 
 
 class InventoryPurchaseImport(BaseModel):
@@ -39,7 +41,9 @@ def _selected_inventory(assetids):
 @router.post("/api/inventory/holdings/preview")
 def api_inventory_holdings_preview(body: InventoryPurchasePreview):
     from app.state import get_purchases
-    from app.inventory_holdings import buff_match_signature, match_buff_purchases, positive_price, buff_commodity_prices
+    from app.inventory_holdings import (
+        buff_commodity_prices, buff_match_signature, buff_purchase_reference, match_buff_purchases, positive_price,
+    )
     from buff import BuffAuthExpired, BuffRateLimited, BuffVerificationRequired, BuffRequestBlocked
     from buff.buyer import BuffPurchaseHistoryError
     from requests.exceptions import RequestException
@@ -106,17 +110,23 @@ def api_inventory_holdings_preview(body: InventoryPurchasePreview):
     preview = []
     for item in items:
         assetid = str(item["assetid"])
-        cost = {"price": None, "source": "manual", "price_candidates": []}
+        cost = {"price": None, "source": "manual", "price_candidates": [],
+                "market_price": None, "purchased_at": None}
         order_id = ""
         if assetid in matches:
             order_id = str(matches[assetid]["id"]).strip()
+            cost.update(buff_purchase_reference(matches[assetid]))
             cost.update(price=positive_price(matches[assetid].get("price")), source="buff",
                         buff_order_id=order_id, buff_match_signature=buff_match_signature(steam_id, assetid, order_id))
         elif assetid in commodity_prices:
             cost.update(commodity_prices[assetid])
         preview.append({"assetid": assetid, "name": item.get("name") or item.get("market_hash_name"),
                         "exists": assetid in existing or bool(order_id and order_id in existing_orders), **cost})
-    return {"ok": True, "warning": warning, "items": preview}
+    from app.purchase_market import enrich_purchase_market_prices
+    market_warning = enrich_purchase_market_prices(preview, {
+        str(item["assetid"]): item.get("market_hash_name") or item.get("name") for item in items
+    })
+    return {"ok": True, "warning": "；".join(filter(None, [warning, market_warning])), "items": preview}
 
 
 @router.post("/api/inventory/holdings")
@@ -147,8 +157,11 @@ def api_inventory_add_holdings(body: InventoryPurchaseImport):
         name = item.get("market_hash_name") or item.get("name")
         if not name:
             return {"ok": False, "error": "库存物品缺少名称，请刷新库存"}
+        if row.purchased_at and row.purchased_at > time.time() + 60:
+            return {"ok": False, "error": "购买时间不能晚于当前时间"}
         records.append({"assetid": assetid, "name": name, "price": price or 0, "buff_order_id": order_id or None,
-                        "at": time.time(), "pending_receipt": False})
+                        "at": row.purchased_at or time.time(), "pending_receipt": False,
+                        "market_price": positive_price(row.market_price)})
     try:
         result = db_import_inventory_purchases(records)
     except ValueError as exc:

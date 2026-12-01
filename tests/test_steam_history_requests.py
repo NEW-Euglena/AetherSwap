@@ -78,3 +78,13 @@ def test_history_rejected_login_suggests_refresh_without_claiming_rate_limit(mon
     assert caught.value.retryable is False
     assert "刷新 Steam 登录" in str(caught.value)
     assert "429" not in str(caught.value)
+
+
+@pytest.mark.parametrize("prefix, currency", [("$", None), ("￥", None), ("¥", None), ("US$", "USD"), ("CN¥", "CNY")])
+def test_verified_history_currency_needs_explicit_prefix(monkeypatch, prefix, currency):
+    prices = [["Aug 01 2026 01: +0", 10.5, "2"]]
+    raw = response(body={"success": True, "prices": prices, "price_prefix": prefix, "item": "USD sticker"})
+    monkeypatch.setattr(client.requests, "get", lambda *_args, **_kw: raw)
+    assert client.fetch_history("Test Item", return_currency=True, verified_currency_only=True) == {
+        "history": prices, "currency": currency,
+    }
