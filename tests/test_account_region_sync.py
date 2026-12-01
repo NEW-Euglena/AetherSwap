@@ -260,22 +260,26 @@ def test_get_wallet_balance_fallback_returns_currency_for_zero_balance(monkeypat
 
     payload = {
         "response": {
-            "balance": 0,
+            "has_wallet": True,
+            "balance": "0",
             "delayed_balance": 0,
-            "currency": 23,
-            "country": "CN",
+            "currency_code": 23,
+            "user_country_code": "CN",
         }
     }
 
     monkeypatch.setattr(proxy_manager, "get_proxy_manager", lambda: _ProxyManager())
-    monkeypatch.setattr(gift_engine, "get_base_auth_status", lambda cookies, **_kwargs: ("jwt-token", "CN", {}))
-    monkeypatch.setattr(gift_engine.requests, "get", lambda *args, **kwargs: _Response("", payload))
+    config = html.escape(json.dumps({"webapi_token": "jwt-token"}), quote=True)
+    page = f'<div data-store_user_config="{config}"></div>'
+    monkeypatch.setattr(gift_engine.requests, "get", lambda *args, **kwargs: _Response(page))
+    monkeypatch.setattr(gift_engine.requests, "post", lambda *args, **kwargs: _Response(payload=payload))
 
     wallet = gift_engine.get_wallet_balance("steamLoginSecure=x")
 
     assert wallet["balance_raw"] == 0
     assert wallet["currency_code"] == "CNY"
     assert wallet["currency_id"] == 23
+    assert wallet["wallet_country"] == "CN"
 
 
 def test_get_wallet_balance_rejects_unknown_currency_id(monkeypatch):

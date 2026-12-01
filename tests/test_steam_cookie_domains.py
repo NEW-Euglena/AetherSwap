@@ -106,28 +106,48 @@ def test_manual_cookie_keeps_scoped_credentials_for_same_account(monkeypatch, tm
     assert config.steam_cookie_for_host(config.get_steam(), CHECKOUT) == ""
 
 
-def test_wallet_fallback_uses_store_cookie_and_preserves_zero_balance(monkeypatch):
+@pytest.mark.parametrize(
+    ("currency_id", "amount", "country", "expected"),
+    [(23, "0", "CN", (0, "CNY", "CN")), (8, "12300", "JP", (123, "JPY", "JP"))],
+)
+def test_wallet_fallback_uses_store_cookie_and_preserves_balance(
+    monkeypatch, currency_id, amount, country, expected,
+):
     monkeypatch.setattr(proxy_manager, "get_proxy_manager", lambda: SimpleNamespace(get_proxies_for_request=lambda: None))
     calls = []
     store_page = html.escape(json.dumps({"webapi_token": "test-token", "country_code": "CN"}), quote=True)
 
     def read(url, **kwargs):
-        host = urlsplit(url).hostname
+        target = urlsplit(url)
+        host = target.hostname
         calls.append(host)
         if host == COMMUNITY:
             assert kwargs["cookies"].get("sessionid", domain=COMMUNITY) == COMMUNITY
             return SimpleNamespace(status_code=200, url=url, text="")
-        if host == STORE:
-            assert kwargs["cookies"].get("sessionid", domain=STORE) == STORE
-            return SimpleNamespace(status_code=200, url=url, text=f'<div data-store_user_config="{store_page}"></div>')
+        assert host == STORE and target.path == "/account/"
+        assert kwargs["cookies"].get("sessionid", domain=STORE) == STORE
+        return SimpleNamespace(status_code=200, url=url, text=f'<div data-store_user_config="{store_page}"></div>')
+
+    def read_wallet(url, **kwargs):
+        target = urlsplit(url)
+        assert target.hostname == "api.steampowered.com"
+        assert target.path == "/IUserAccountService/GetClientWalletDetails/v1/"
+        calls.append(target.hostname)
         assert "cookies" not in kwargs
+        assert kwargs["data"]["access_token"] == "test-token"
+        assert kwargs["allow_redirects"] is False
         return SimpleNamespace(
-            status_code=200, url=url, json=lambda: {"response": {"balance": 0, "currency": 23}},
+            status_code=200, url=url,
+            json=lambda: {"response": {
+                "has_wallet": True, "balance": amount, "currency_code": currency_id,
+                "wallet_country_code": country, "user_country_code": "US",
+            }},
         )
 
     monkeypatch.setattr(gift_engine.requests, "get", read)
+    monkeypatch.setattr(gift_engine.requests, "post", read_wallet)
     wallet = gift_engine.get_wallet_balance(cookie(COMMUNITY), store_cookies_raw=cookie(STORE))
-    assert (wallet["balance_raw"], wallet["currency_code"]) == (0, "CNY")
+    assert (wallet["balance_raw"], wallet["currency_code"], wallet["country_code"]) == expected
     assert calls == [COMMUNITY, STORE, "api.steampowered.com"]
 
 

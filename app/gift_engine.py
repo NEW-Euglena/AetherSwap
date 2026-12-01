@@ -260,51 +260,60 @@ def get_wallet_balance(cookies_raw: str, *, store_cookies_raw: str | None = None
         store_cookies = cookies_raw if store_cookies_raw is None else store_cookies_raw
         if not store_cookies:
             raise RuntimeError("缺少 Steam 商店 Cookie")
-        jwt_token, _, _ = get_base_auth_status(store_cookies)
-        if jwt_token:
-            api_url = (
-                "https://api.steampowered.com/IWalletService/GetWalletDetails/v1"
-                f"?access_token={jwt_token}"
-            )
-            resp = requests.get(api_url, headers=_HEADERS, proxies=proxies, verify=False, timeout=15)
-            if resp.status_code != 200:
-                raise RuntimeError(f"Steam 钱包 API 返回 HTTP {resp.status_code}")
-            payload = resp.json()
-            data = payload.get("response") if isinstance(payload, dict) else None
-            if not isinstance(data, dict):
-                raise RuntimeError("Steam 钱包 API 缺少钱包数据")
-            balance_raw  = int(data.get("balance", 0))
-            delayed_raw  = int(data.get("delayed_balance", 0))
-            total_raw    = balance_raw + delayed_raw
-            currency_id  = int(data.get("currency", 0))
-            wallet_country = _normalize_country_code(
-                data.get("country")
-                or data.get("wallet_country")
-                or data.get("country_code")
-            )
-            if currency_id > 0 and "balance" in data:
-                currency_info = _CURRENCY_MAP.get(currency_id)
-                if not currency_info:
-                    unknown_currency_id = currency_id
-                    raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
-                code, symbol = currency_info
-                display = (
-                    f"{symbol}{total_raw:,}"
-                    if currency_id in _NO_DIVIDE_CURRENCIES
-                    else f"{symbol}{total_raw / 100.0:.2f}"
-                )
-                return {
-                    "balance_raw": total_raw,
-                    "balance_display": display,
-                    "currency_code": code,
-                    "currency_symbol": symbol,
-                    "currency_id": currency_id,
-                    "wallet_country": wallet_country,
-                    "country_code": wallet_country,
-                }
-            failures.append("Steam 钱包 API 缺少钱包数据")
-        else:
-            failures.append("Steam 商店购物车缺少钱包鉴权信息")
+        account_page = requests.get(
+            f"https://{STEAM_STORE_HOST}/account/",
+            cookies=cookies_for_host(_build_cookies(store_cookies), STEAM_STORE_HOST),
+            headers=_HEADERS, proxies=proxies, timeout=15,
+        )
+        _require_steam_page(account_page, STEAM_STORE_HOST, "Steam 商店账号页面")
+        jwt_token = _extract_store_user_config(account_page.text).get("webapi_token")
+        if not isinstance(jwt_token, str) or not jwt_token:
+            raise RuntimeError("Steam 商店账号页面缺少钱包鉴权信息")
+
+        resp = requests.post(
+            "https://api.steampowered.com/IUserAccountService/GetClientWalletDetails/v1/",
+            data={"access_token": jwt_token, "input_json": "{}"},
+            headers=_HEADERS, proxies=proxies, timeout=15, allow_redirects=False,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Steam 钱包 API 返回 HTTP {resp.status_code}")
+        payload = resp.json()
+        data = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or data.get("has_wallet") is not True or "balance" not in data:
+            raise RuntimeError("Steam 钱包 API 缺少有效钱包数据")
+
+        currency_id = data.get("currency_code")
+        if type(currency_id) is not int or currency_id <= 0:
+            raise RuntimeError("Steam 钱包 API 缺少有效结算币种")
+        currency_info = _CURRENCY_MAP.get(currency_id)
+        if not currency_info:
+            unknown_currency_id = currency_id
+            raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
+        total_raw = int(data["balance"]) + int(data.get("delayed_balance", 0))
+        # 钱包 API 使用百分之一单位，前端对无小数币种沿用整数金额。
+        if currency_id in _NO_DIVIDE_CURRENCIES:
+            total_raw, remainder = divmod(total_raw, 100)
+            if remainder:
+                raise RuntimeError("Steam 钱包余额与结算币种精度不一致")
+        wallet_country = (
+            _normalize_country_code(data.get("wallet_country_code"))
+            or _normalize_country_code(data.get("user_country_code"))
+        )
+        code, symbol = currency_info
+        display = (
+            f"{symbol}{total_raw:,}"
+            if currency_id in _NO_DIVIDE_CURRENCIES
+            else f"{symbol}{total_raw / 100.0:.2f}"
+        )
+        return {
+            "balance_raw": total_raw,
+            "balance_display": display,
+            "currency_code": code,
+            "currency_symbol": symbol,
+            "currency_id": currency_id,
+            "wallet_country": wallet_country,
+            "country_code": wallet_country,
+        }
     except RuntimeError as exc:
         failures.append(str(exc))
     except (requests.RequestException, ValueError, TypeError) as exc:
