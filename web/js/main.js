@@ -120,7 +120,8 @@ async function refreshStatus() {
     if (inline) inline.textContent = statusText;
     const stepLabels = {
       STEAM_COOLDOWN: "等待 Steam 市场恢复",
-      STEAM_RATE_LIMITED: "Steam 持续限流，选品已停止"
+      STEAM_RATE_LIMITED: "Steam 持续限流，选品已停止",
+      SYNCING_RECEIPTS: "正在同步收货状态"
     };
     const stepDesc = stepLabels[d.step] || d.step || "";
     const item = d.progress_item || "";

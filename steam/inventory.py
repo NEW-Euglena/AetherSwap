@@ -88,6 +88,15 @@ def _fetch_full_context(
             return None
         current_assets = data.get("assets") or []
         current_descs = data.get("descriptions") or []
+        # 跨页保留每个上下文及资产对应的磨损和模板编号。
+        properties = {
+            (str(row.get("contextid")), str(row.get("assetid"))): row.get("asset_properties")
+            for row in (data.get("asset_properties") or []) if isinstance(row, dict)
+        }
+        for asset in current_assets:
+            props = properties.get((str(asset.get("contextid")), str(asset.get("assetid"))))
+            if isinstance(props, list):
+                asset["asset_properties"] = props
         if not current_assets:
             break
         all_assets.extend(current_assets)

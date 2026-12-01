@@ -632,6 +632,27 @@ class BuffBuyer:
         except Exception:
             return None
 
+    def get_bill_orders(self, order_ids: list, game: str = "csgo") -> Optional[list]:
+        """按账单号只读核对，查无记录时保留原收货状态。"""
+        ids = list(dict.fromkeys(
+            value for raw in order_ids
+            if (value := _normalize_server_identifier(raw))
+        ))
+        if not ids:
+            return []
+        response = self._make_request(
+            "GET", API_BILL_ORDER_INFO,
+            params={"bill_orders": ",".join(ids), "game": game,
+                    "_": str(int(time.time() * 1000))},
+            headers={"Referer": f"https://buff.163.com/market/buy_order/history?game={game}"},
+        )
+        data = response.get("data")
+        items = data.get("items") if isinstance(data, dict) else None
+        if response.get("code") != "OK" or not isinstance(items, list):
+            return None
+        return [item for item in items if isinstance(item, dict)
+                and _normalize_server_identifier(item.get("id")) in ids]
+
     def get_purchase_history_page(self, page_num: int = 1, game: str = "csgo") -> dict:
         """沿用付款查询的历史接口，已完成状态在本地过滤。"""
         response = self._make_request(

@@ -210,6 +210,9 @@ class BuffClient:
     def get_steam_trades(self) -> Optional[list]:
         return self._run(lambda buyer: buyer.get_steam_trades())
 
+    def get_bill_orders(self, order_ids: List[str], game: str = "csgo") -> Optional[list]:
+        return self._run(lambda buyer: buyer.get_bill_orders(order_ids, game))
+
     def get_goods_steam_price_cny(
         self, search_name: str, game: str = "csgo"
     ) -> Optional[float]:
