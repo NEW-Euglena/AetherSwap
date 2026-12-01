@@ -67,3 +67,14 @@ def test_history_success_contract_is_unchanged(monkeypatch, return_currency):
     result = client.fetch_history("Test Item", return_currency=return_currency)
     assert result == ({"history": prices, "currency": "USD"} if return_currency else prices)
     assert sent[0]["headers"]["Accept-Language"] == "en-US,en;q=0.9"
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_history_rejected_login_suggests_refresh_without_claiming_rate_limit(monkeypatch, status):
+    monkeypatch.setattr(client.requests, "get", lambda *_args, **_kwargs: response(status, []))
+    with pytest.raises(client.SteamHistoryError) as caught:
+        client.fetch_history("Test Item", raise_on_error=True)
+    assert caught.value.status_code == status
+    assert caught.value.retryable is False
+    assert "刷新 Steam 登录" in str(caught.value)
+    assert "429" not in str(caught.value)

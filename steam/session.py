@@ -1,6 +1,10 @@
+import base64
+import json
+import math
+import time
 from threading import Lock
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 import urllib3
@@ -59,6 +63,22 @@ def parse_cookies(cookie_str: str) -> dict:
             k, _, v = s.partition("=")
             out[k.strip()] = v.strip()
     return out
+
+
+def steam_login_cookie_expired(cookie_str: str) -> bool:
+    """只识别明确过期的 JWT，其他会话仍须在线验证。"""
+    secure = parse_cookies(cookie_str or "").get("steamLoginSecure", "")
+    token = unquote(secure).partition("||")[2]
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    try:
+        payload = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+        claims = json.loads(payload)
+        expiry = claims.get("exp") if isinstance(claims, dict) else None
+        return type(expiry) in (int, float) and math.isfinite(expiry) and expiry <= time.time()
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 
 def cookies_for_host(cookies: dict, host: str) -> requests.cookies.RequestsCookieJar:

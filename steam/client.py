@@ -11,7 +11,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 CURRENCY_CNY = "CNY"
 CURRENCY_USD = "USD"
 DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://steamcommunity.com/market/",
@@ -287,6 +287,8 @@ class SteamHistoryError(Exception):
             if self.status_code == 429:
                 self.retry_after = parse_retry_after(response.headers.get("Retry-After"))
                 details.append(f"cooldown={self.retry_after:g}s")
+            elif self.status_code in (400, 401, 403):
+                details.append("Steam 登录态可能失效，请在设置中刷新 Steam 登录后重试")
         super().__init__("; ".join(details))
 
 

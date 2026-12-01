@@ -25,7 +25,7 @@ from app.accounts import (
     update_account,
 )
 from config import STEAM_COMMUNITY_HOST, STEAM_COOKIE_HOSTS
-from steam.session import cookies_for_host, parse_cookies
+from steam.session import cookies_for_host, parse_cookies, steam_login_cookie_expired
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _STEAM_AUTH_POLL_MAX_ATTEMPTS = 30
@@ -46,7 +46,7 @@ def _verify_steam_cookies_valid(cookie_str: str, steam_id: str = "") -> Optional
     if not cookie_dict.get("steamLoginSecure"):
         return False
     cookie_steam_id = steam_id_from_cookie_str(cookie_str)
-    if not cookie_steam_id or (steam_id and cookie_steam_id != steam_id):
+    if not cookie_steam_id or (steam_id and cookie_steam_id != steam_id) or steam_login_cookie_expired(cookie_str):
         return False
     session = _req.Session()
     session.verify = False
